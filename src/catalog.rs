@@ -3,11 +3,15 @@ use crate::{
     meili::Meili,
 };
 use anyhow::{Context, Result, bail, ensure};
-use postgres::{GenericClient, NoTls, types::ToSql};
+use postgres::{
+    NoTls,
+    types::{ToSql, Type},
+};
 use r2d2_postgres::PostgresConnectionManager;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
+    collections::HashSet,
     sync::{Arc, atomic::Ordering::Relaxed},
     thread,
     time::{Duration, Instant},
@@ -107,36 +111,69 @@ impl Catalog {
         })
     }
 
-    fn upsert(db: &mut impl GenericClient, r: &Resource) -> Result<()> {
+    fn checked_url(r: &Resource) -> Result<String> {
         ensure!(KINDS[1..].contains(&r.kind.as_str()), "未知分类");
-        let url = normalize_url(&r.url)?;
-        let title = r.title.trim();
         ensure!(
-            (1..=100).contains(&title.chars().count()) && r.description.chars().count() <= 1000,
+            (1..=100).contains(&r.title.trim().chars().count())
+                && r.description.chars().count() <= 1000,
             "标题需 1–100 字，简介最多 1000 字"
         );
-        db.execute(
-            "INSERT INTO resources(kind,url,title,description)
-            VALUES($1,$2,$3,$4) ON CONFLICT(url) DO UPDATE SET
-            kind=excluded.kind,title=excluded.title,description=excluded.description,
-            updated=clock_timestamp()
-            WHERE (resources.kind,resources.title,resources.description)
-              IS DISTINCT FROM (excluded.kind,excluded.title,excluded.description)",
-            &[&r.kind, &url, &title, &r.description],
+        normalize_url(&r.url)
+    }
+
+    const UPSERT: &str = "INSERT INTO resources(kind,url,title,description)
+        SELECT k, u, t, d FROM unnest($1::text[], $2::text[], $3::text[], $4::text[])
+            AS batch(k, u, t, d)
+        ON CONFLICT(url) DO UPDATE SET
+        kind=excluded.kind,title=excluded.title,description=excluded.description,
+        updated=clock_timestamp()
+        WHERE (resources.kind,resources.title,resources.description)
+          IS DISTINCT FROM (excluded.kind,excluded.title,excluded.description)";
+
+    pub fn put(&self, r: &Resource) -> Result<()> {
+        let url = Self::checked_url(r)?;
+        self.pool.get()?.execute(
+            Self::UPSERT,
+            &[
+                &std::slice::from_ref(&r.kind),
+                &std::slice::from_ref(&url),
+                &std::slice::from_ref(&r.title.trim()),
+                &std::slice::from_ref(&r.description),
+            ],
         )?;
         Ok(())
     }
 
-    pub fn put(&self, r: &Resource) -> Result<()> {
-        Self::upsert(&mut *self.pool.get()?, r)
-    }
-
     pub fn import(&self, json: &str) -> Result<usize> {
-        let items: Vec<Resource> = serde_json::from_str(json)?;
+        let mut items: Vec<Resource> = serde_json::from_str(json)?;
+        for (i, item) in items.iter_mut().enumerate() {
+            item.url = Self::checked_url(item).with_context(|| format!("第 {} 条", i + 1))?;
+        }
         let mut db = self.pool.get()?;
         let mut tx = db.transaction()?;
-        for (i, item) in items.iter().enumerate() {
-            Self::upsert(&mut tx, item).with_context(|| format!("第 {} 条", i + 1))?;
+        let stmt = tx.prepare(Self::UPSERT)?;
+        // A single INSERT cannot update the same target twice. Split on
+        // repeated normalized URLs so edits keep their original order.
+        let mut start = 0;
+        while start < items.len() {
+            let mut seen = HashSet::new();
+            let mut kinds = vec![];
+            let mut urls = vec![];
+            let mut titles = vec![];
+            let mut descriptions = vec![];
+            for r in items[start..].iter().take(512) {
+                if !seen.insert(&r.url) {
+                    break;
+                }
+                kinds.push(&r.kind);
+                urls.push(&r.url);
+                titles.push(r.title.trim());
+                descriptions.push(&r.description);
+            }
+            let end = start + urls.len();
+            tx.execute(&stmt, &[&kinds, &urls, &titles, &descriptions])
+                .with_context(|| format!("第 {}–{} 条", start + 1, end))?;
+            start = end;
         }
         tx.commit()?;
         Ok(items.len())
@@ -164,17 +201,18 @@ impl Catalog {
         result
     }
 
-    fn by_ids(&self, ids: &[i64]) -> Result<Vec<Hit>> {
-        let rows = self.pool.get()?.query(
+    fn by_ids(conn: &mut postgres::Client, ids: &[i64]) -> Result<Vec<Hit>> {
+        let rows = conn.query_typed(
             "SELECT id,kind,url,title,description FROM resources
              WHERE id=ANY($1) ORDER BY array_position($1,id)",
-            &[&ids],
+            &[(&ids, Type::INT8_ARRAY)],
         )?;
         Ok(rows.into_iter().map(hit).collect())
     }
 
     fn lookup(&self, query: &str, kind: usize, page: usize) -> Result<Vec<Hit>> {
         ensure!(kind < KINDS.len() && page <= 10000, "无效分类或页码");
+        let mut conn = self.pool.get()?;
         let engine = self
             .engine
             .as_ref()
@@ -182,7 +220,7 @@ impl Catalog {
         let mut key = None;
         let mut use_engine = false;
         if self.cache.enabled() || engine.is_some() {
-            let state = self.pool.get()?.query_one(
+            let state = conn.query_typed_one(
                 "SELECT version::text, EXISTS(SELECT FROM search_outbox) FROM search_epoch",
                 &[],
             )?;
@@ -194,7 +232,7 @@ impl Catalog {
                     digest(query)
                 );
                 if let Some(ids) = self.cache.get(&name) {
-                    let hits = self.by_ids(&ids)?;
+                    let hits = Self::by_ids(&mut conn, &ids)?;
                     if hits.len() == ids.len() {
                         self.cache.metrics.cache_hits.fetch_add(1, Relaxed);
                         return Ok(hits);
@@ -207,20 +245,24 @@ impl Catalog {
         let hits = if let Some(engine) = engine.filter(|_| use_engine) {
             match engine.search(query, kind, page) {
                 Ok(ids) => {
-                    let hits = self.by_ids(&ids)?;
-                    if hits.len() != ids.len() || self.pending()? {
-                        return self.postgres_search(query, kind, page);
+                    let hits = Self::by_ids(&mut conn, &ids)?;
+                    if hits.len() != ids.len()
+                        || conn
+                            .query_typed_one("SELECT EXISTS(SELECT FROM search_outbox)", &[])?
+                            .get::<_, bool>(0)
+                    {
+                        return Self::postgres_search(&mut conn, query, kind, page);
                     }
                     hits
                 }
                 Err(e) => {
                     self.cache.metrics.meili_errors.fetch_add(1, Relaxed);
                     eprintln!("Meilisearch 查询失败，回退 PostgreSQL：{e}");
-                    return self.postgres_search(query, kind, page);
+                    return Self::postgres_search(&mut conn, query, kind, page);
                 }
             }
         } else {
-            self.postgres_search(query, kind, page)?
+            Self::postgres_search(&mut conn, query, kind, page)?
         };
         if let Some(key) = key {
             let ids: Vec<_> = hits.iter().map(|h| h.id).collect();
@@ -229,38 +271,61 @@ impl Catalog {
         Ok(hits)
     }
 
-    fn postgres_search(&self, query: &str, kind: usize, page: usize) -> Result<Vec<Hit>> {
+    fn postgres_search(
+        conn: &mut postgres::Client,
+        query: &str,
+        kind: usize,
+        page: usize,
+    ) -> Result<Vec<Hit>> {
         let limit = (PAGE + 1) as i64;
         let offset = (page * PAGE) as i64;
-        let mut args: Vec<&(dyn ToSql + Sync)> = vec![&limit, &offset];
+        let mut args: Vec<(&(dyn ToSql + Sync), Type)> =
+            vec![(&limit, Type::INT8), (&offset, Type::INT8)];
         let mut sql =
             String::from("SELECT id,kind,url,title,description FROM resources WHERE true");
         if kind != 0 {
-            args.push(&KINDS[kind]);
+            args.push((&KINDS[kind], Type::TEXT));
             sql.push_str(" AND kind=$3");
         }
         // Match literal substrings, including %, _ and the escape character itself.
         let patterns: Vec<_> = query
             .split_whitespace()
             .map(|w| {
-                format!(
-                    "%{}%",
-                    w.replace('!', "!!").replace('%', "!%").replace('_', "!_")
-                )
+                let is_pair =
+                    w.chars().count() == 2 && w.chars().all(|c| ('一'..='鿿').contains(&c));
+                if is_pair {
+                    (w.to_owned(), true)
+                } else {
+                    (
+                        format!(
+                            "%{}%",
+                            w.replace('!', "!!").replace('%', "!%").replace('_', "!_")
+                        ),
+                        false,
+                    )
+                }
             })
             .collect();
-        for pattern in &patterns {
-            args.push(pattern);
-            sql.push_str(&format!(" AND body LIKE lower(${}) ESCAPE '!'", args.len()));
+        for (pattern, is_pair) in &patterns {
+            args.push((pattern, Type::TEXT));
+            let n = args.len();
+            if *is_pair {
+                sql.push_str(&format!(" AND tg_han_pairs(body) @> ARRAY[${n}]"));
+            } else {
+                sql.push_str(&format!(" AND body LIKE lower(${n}) ESCAPE '!'"));
+            }
         }
         if !patterns.is_empty() {
-            args.push(&query);
-            sql.push_str(&format!(" ORDER BY (lower(title)=lower(${0})) DESC, starts_with(lower(title),lower(${0})) DESC,",args.len()));
+            args.push((&query, Type::TEXT));
+            let n = args.len();
+            sql.push_str(&format!(
+                " ORDER BY (lower(title)=lower(${n})) DESC, starts_with(lower(title),lower(${n})) DESC,"
+            ));
         } else {
             sql.push_str(" ORDER BY");
         }
         sql.push_str(" updated DESC,id DESC LIMIT $1 OFFSET $2");
-        let rows = self.pool.get()?.query(&sql, &args)?;
+        let rows = conn.query_typed(&sql, &args)?;
         Ok(rows.into_iter().map(hit).collect())
     }
 }
@@ -477,3 +542,6 @@ impl Catalog {
         Ok(rows.into_iter().map(|r| r.get(0)).collect())
     }
 }
+
+#[cfg(test)]
+mod perf;

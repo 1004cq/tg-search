@@ -25,7 +25,7 @@ fn postgres_and_bot() -> Result<()> {
     with_db("bot", exercise)
 }
 
-fn with_db(label: &str, exercise: impl FnOnce(Catalog) -> Result<()>) -> Result<()> {
+pub(crate) fn with_db(label: &str, exercise: impl FnOnce(Catalog) -> Result<()>) -> Result<()> {
     let mut config = env::var("TEST_DATABASE_URL")?.parse::<postgres::Config>()?;
     let mut conn = config.connect(postgres::NoTls)?;
     let schema = format!("tg_test_{label}_{}", std::process::id());
@@ -266,6 +266,42 @@ fn redis_cache_and_limits() -> Result<()> {
         db.put(&Resource::parse("频道 @DevNews Rust 教程"))?;
         assert_eq!(db.search("Rust", 0, 0)?.len(), 1);
         assert_eq!(db.cache.metrics.redis_errors.load(Relaxed), 1);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn batched_import_and_han_pairs() -> Result<()> {
+    with_db("bulk", |db| {
+        let mut rows: Vec<_> = (1..=515)
+            .map(|n| {
+                json!({
+                    "kind":"频道","title":format!("课程 {n}"),"url":format!("t.me/Archives/{n}")
+                })
+            })
+            .collect();
+        let failed = json!({"kind":"群组","title":"数据库\u{0}错误","url":"@InvalidText"});
+        rows.push(failed);
+        assert!(db.import(&serde_json::to_string(&rows)?).is_err());
+        assert_eq!(db.count()?, 0, "the first 512 must also roll back");
+        rows.pop();
+        rows.push(json!({"kind":"视频","title":"机器人开发教程","url":"https://t.me/archives/515","description":"Rust 入门"}));
+        rows.push(json!({"kind":"群组","title":"教程","url":"@devgroup"}));
+        rows.push(json!({"kind":"群组","title":"教程","url":"@DevGroup"}));
+        let data = serde_json::to_string(&rows)?;
+        assert_eq!(db.import(&data)?, 518);
+        assert_eq!(db.count()?, 516);
+        assert_eq!(db.search("课程", 2, 102)?.len(), 4);
+        assert_eq!(db.search("教程", 0, 0)?[0].resource.title, "教程");
+        assert_eq!(db.search("器人 Rust", 3, 0)?.len(), 1);
+        assert_eq!(db.search("开发 入门", 3, 0)?.len(), 1);
+        assert!(db.search("开教", 0, 0)?.is_empty());
+        assert!(db.search("教程", 2, 0)?.is_empty());
+        db.put(&Resource::parse("视频 t.me/archives/515 更新"))?;
+        assert_eq!(db.search("教程", 0, 0)?.len(), 1);
+        db.remove("@devgroup")?;
+        assert!(db.search("教程", 0, 0)?.is_empty());
         Ok(())
     })
 }

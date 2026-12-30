@@ -116,7 +116,7 @@ histogram_quantile(0.95, sum by (le) (rate(tg_search_seconds_bucket[5m])))
 
 ### 批量收录
 
-按 resources.example.json 编写 UTF-8 JSON 数组，每项包含 kind、url、title，可选 description。运行 `cargo run --locked -- import 文件名.json`。链接统一为小写用户名的 https://t.me/ 地址，相同链接覆盖旧内容。单条失败会回滚整批。命令行 `search` 只显示第一页，`stats` 查看总量。
+按 resources.example.json 编写 UTF-8 JSON 数组，每项包含 kind、url、title，可选 description。运行 `cargo run --locked -- import 文件名.json`。链接统一为小写用户名的 https://t.me/ 地址，相同链接按文件顺序覆盖旧内容。程序先校验文件，再在同一事务中分批写入，每批最多 512 条。重复链接会触发提前分批。任何一批失败都会回滚整个文件。命令行 `search` 只显示第一页，`stats` 查看总量。
 
 ### 自动收录
 
@@ -124,11 +124,15 @@ histogram_quantile(0.95, sum by (le) (rate(tg_search_seconds_bucket[5m])))
 
 没有历史回填。频道删除帖子、改名或转私密时，原链接可能失效，需要管理员手动清理。请只收录适合向所有用户公开的内容。
 
+## 旧版升级
+
+首次启动时程序会在现有资源表上创建汉字对索引，并将原有的逐行同步触发器切换为按语句处理。已排队的索引任务会保留，无需全量重建 Meilisearch。请使用拥有资源表的数据库账号。普通索引构建会暂时阻塞资源写入，大库建议在低峰期执行。可先运行 `cargo run --locked -- stats` 完成迁移，再启动机器人。
+
 ## 数据库与测试
 
 可直接设置 `DATABASE_URL` 连接已有 PostgreSQL，跳过 Compose。当前数据库连接使用 NoTls，仅用于本地或受保护的隧道。首次启动应用会执行 schema.sql，需要建表和安装 pg_trgm 的权限，或由 DBA 预装扩展。
 
-PostgreSQL 模式在标题、简介和链接路径中匹配全部关键词，忽略大小写，优先展示标题完全匹配、前缀匹配，再按更新时间倒序。使用 PostgreSQL GIN 和 pg_trgm。短于三个字符的词也可搜索，但可能扫描全表。Telegram 更新仍串行处理，索引同步在独立线程运行，适合小规模部署，尚未做高并发压测。
+PostgreSQL 模式在标题、简介和链接路径中匹配全部关键词，忽略大小写，优先展示标题完全匹配、前缀匹配，再按更新时间倒序。长度为两个汉字（U+4E00–U+9FFF）的关键词使用相邻汉字对 GIN 索引，例如「教程」能命中「开发教程」。其他词沿用字面子串查询，较长的词可使用 pg_trgm 索引。单字及部分短词仍可能扫描全表。Telegram 更新仍串行处理，索引同步在独立线程运行，适合小规模部署，尚未做高并发压测。
 
 ```bash
 cargo fmt --check
@@ -150,4 +154,12 @@ cargo test --locked hot_and_limits -- --ignored
 cargo test --locked redis_cache_and_limits -- --ignored
 # 同时启用全部服务后执行完整测试
 cargo test --locked -- --include-ignored --test-threads=1
+```
+
+### 本地性能对比
+
+配置好上面的 TEST_DATABASE_URL 后运行以下命令。测试在独立的临时 schema 中生成 5 万条资源，并输出首次导入、重复导入 2,000 条的耗时，以及双字词、三字词、最新浏览的查询延迟。每项查询预热 5 次，再取 50 次样本的中位数和 P95，单位为微秒。配置 REDIS_URL 后额外检查缓存命中。测试不包含 Telegram 网络往返或 Meilisearch 查询。
+
+```bash
+cargo test --locked compare_search_paths -- --ignored --nocapture
 ```

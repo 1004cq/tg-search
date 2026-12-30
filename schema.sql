@@ -11,6 +11,18 @@ CREATE TABLE IF NOT EXISTS resources (
     updated timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
+-- pg_trgm cannot narrow a leading-wildcard pattern with only two characters.
+-- Index adjacent Han characters, ignoring numbers, Latin text and punctuation.
+CREATE OR REPLACE FUNCTION tg_han_pairs(input text)
+RETURNS text[] LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+    SELECT ARRAY(
+        SELECT substr(run[1], pos, 2)
+        FROM regexp_matches(input COLLATE "C", '[一-鿿]{2,}', 'g') AS run
+        CROSS JOIN LATERAL generate_series(1, char_length(run[1]) - 1) AS pos
+    )
+$$;
+CREATE INDEX IF NOT EXISTS resources_han_pairs ON resources USING gin (tg_han_pairs(body));
+
 CREATE INDEX IF NOT EXISTS resources_body ON resources USING gin (body gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS resources_recent ON resources (updated DESC, id DESC);
 CREATE INDEX IF NOT EXISTS resources_category ON resources (kind, updated DESC, id DESC);
@@ -35,11 +47,15 @@ CREATE TABLE IF NOT EXISTS search_votes (
     PRIMARY KEY(day,term,voter)
 );
 
-CREATE OR REPLACE FUNCTION tg_enqueue_search() RETURNS trigger LANGUAGE plpgsql AS $$
+-- Each statement contributes at most one cache invalidation per nonempty
+-- transition table. PostgreSQL gives upserts separate insert/update tables.
+CREATE OR REPLACE FUNCTION tg_enqueue_batch() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    INSERT INTO search_outbox(resource_id) VALUES (COALESCE(NEW.id, OLD.id))
+    INSERT INTO search_outbox(resource_id) SELECT id FROM changed
     ON CONFLICT (resource_id) DO UPDATE SET revision = DEFAULT;
-    UPDATE search_epoch SET version=DEFAULT;
+    IF FOUND THEN
+        UPDATE search_epoch SET version=DEFAULT;
+    END IF;
     RETURN NULL;
 END;
 $$;
@@ -47,11 +63,22 @@ $$;
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid = 'resources'::regclass
+                   AND tgname = 'tg_search_insert') THEN
+        LOCK TABLE resources IN SHARE ROW EXCLUSIVE MODE;
+        IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid = 'resources'::regclass
                    AND tgname = 'tg_search_change') THEN
-        CREATE TRIGGER tg_search_change AFTER INSERT OR UPDATE OR DELETE ON resources
-        FOR EACH ROW EXECUTE FUNCTION tg_enqueue_search();
-        INSERT INTO search_outbox(resource_id) SELECT id FROM resources
-        ON CONFLICT DO NOTHING;
+            -- Existing installations already have a populated queue.
+            DROP TRIGGER tg_search_change ON resources;
+        ELSE
+            INSERT INTO search_outbox(resource_id) SELECT id FROM resources
+            ON CONFLICT DO NOTHING;
+        END IF;
+        CREATE TRIGGER tg_search_insert AFTER INSERT ON resources
+            REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION tg_enqueue_batch();
+        CREATE TRIGGER tg_search_update AFTER UPDATE ON resources
+            REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION tg_enqueue_batch();
+        CREATE TRIGGER tg_search_delete AFTER DELETE ON resources
+            REFERENCING OLD TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION tg_enqueue_batch();
     END IF;
 END;
 $$;
