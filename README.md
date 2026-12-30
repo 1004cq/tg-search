@@ -4,6 +4,27 @@
 
 只能搜索已收录的公开资源。机器人通过 Bot API 长轮询接收更新，不读取私人聊天记录，也无法搜索 Telegram 全站或自行拉取旧帖。
 
+## Ubuntu 24.04 VPS 首次部署
+
+适用于支持 Docker 的新服务器，按 2 核、4 GB 内存配置。在 SSH 终端下载并检查[部署脚本](ops/deploy-tg-search.sh)，然后运行。请准备好 @BotFather 提供的 Token，并确保同一个机器人没有其他轮询进程或 Webhook。
+
+```bash
+curl -fsSLo deploy-tg-search.sh https://raw.githubusercontent.com/1004cq/tg-search/main/ops/deploy-tg-search.sh
+cat deploy-tg-search.sh
+sudo bash deploy-tg-search.sh
+```
+
+脚本在 `/opt/tg-search` 安装固定版本 [633fbf4](https://github.com/1004cq/tg-search/commit/633fbf4336deea8e97392cfa19b3cb44d3c08bdd)，按需安装 Docker，创建独立密码和 Meilisearch 读写密钥，运行迁移并启动 PostgreSQL、Meilisearch、Redis、机器人和每日备份。已有 Docker 时需安装 Buildx 和 Compose v2.24.4 或更高版本。脚本关闭宿主机端口映射，机器人使用长轮询。
+
+按提示输入 Token，私聊机器人发送 `/id`，把自己的数字 ID 填回终端。首次启动资源库为空，可在私聊中发送 `/add 频道 @telegram Telegram 官方频道`，再搜索 `Telegram`。查看状态和日志可执行以下命令。
+
+```bash
+sudo docker compose --project-directory /opt/tg-search ps
+sudo docker compose --project-directory /opt/tg-search logs --tail 50 bot
+```
+
+妥善保存 `/opt/tg-search/.env` 和 `/opt/tg-search/backups/` 的异地副本。定期检查剩余磁盘空间。重新运行脚本会沿用原密钥和固定版本，升级请参照下方维护说明。
+
 ## 本地启动
 
 使用稳定版 Rust、Docker Compose v2 和 OpenSSL。首次创建数据库前生成密码，已有部署请保留原密码。
