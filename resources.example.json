@@ -1,0 +1,14 @@
+[
+  {
+    "kind": "频道",
+    "url": "https://t.me/telegram",
+    "title": "Telegram 官方频道",
+    "description": "Telegram 产品新闻和功能更新"
+  },
+  {
+    "kind": "频道",
+    "url": "@BotNews",
+    "title": "Telegram Bot News",
+    "description": "机器人开发、Bot API 更新"
+  }
+]
