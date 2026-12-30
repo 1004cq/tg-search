@@ -63,6 +63,21 @@ target/debug/tg-search stats
 2. 使用 Telegram Desktop 导出单个公开频道的 JSON，用 `target/debug/tg-search import-history /path/to/result.json` 补录。导出中的频道 ID 必须和白名单及已登记的公开来源相符。已暂停的来源无法导入。已有帖子会跳过，服务事件也会跳过。请将导出文件放在仓库外。
 3. 以频道 ID 和帖子 ID 跟踪帖子，频道改名会更新链接，失去公开用户名时隐藏帖子。暂停只停止新帖与编辑采集。每小时刷新白名单频道信息，另轮查最多 20 个群组或频道主页，每个主页至少间隔一天。连续三次查无该主页后进入人工审核。Bot API 无法可靠获知单帖删除，请用举报或管理命令处理。
 
+### 定时采集公开频道预览
+
+可选的[公开预览采集器](ops/collector/README.md)在宿主机上运行，默认关闭。它从配置的种子频道或本地导航页快照开始，按层发现公开频道，生成 JSON 并通过已有 Rust 导入命令增量更新。无需登录个人账号。公开预览可能缺失或被限流，仅覆盖最近的可见帖子。
+
+```bash
+cd /opt/tg-search
+test -f ops/collector/config.json || cp ops/collector/config.example.json ops/collector/config.json
+# 修改种子和发现深度后，先检查输出
+python3 ops/collector/collect.py
+# 确认后手动导入一次，或按采集器说明启用 systemd 定时任务
+python3 ops/collector/collect.py --apply
+```
+
+部署脚本目前固定在较早的应用版本。若服务器没有 `ops/collector`，可单独复制本目录，无需重建机器人镜像。
+
 ## 启用 Meilisearch 和 Redis
 
 分别用 `openssl rand -hex 24` 生成独立的 `MEILI_MASTER_KEY` 和 `REDIS_PASSWORD`。本地二进制按示例取消 `MEILI_URL`、`REDIS_URL` 注释。容器部署则设置 `BOT_MEILI_URL`、`BOT_REDIS_URL`。

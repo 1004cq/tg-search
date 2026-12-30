@@ -1,0 +1,6 @@
+/config.json
+/state.json
+/latest.json
+/collect.lock
+/__pycache__/
+/*.html

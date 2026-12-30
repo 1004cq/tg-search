@@ -1,0 +1,10 @@
+{
+  "seeds": ["@BotNews"],
+  "exclude": [],
+  "directories": [],
+  "depth": 1,
+  "max_channels": 40,
+  "requests": 12,
+  "pages": 2,
+  "delay": 5
+}

@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh tg-search public previews every 30 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=30min
+RandomizedDelaySec=60s
+
+[Install]
+WantedBy=timers.target

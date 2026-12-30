@@ -1,0 +1,15 @@
+[Unit]
+Description=Import public Telegram previews into tg-search
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+ConditionPathExists=/opt/tg-search/ops/collector/config.json
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/tg-search
+ExecStart=/usr/bin/python3 ops/collector/collect.py --apply
+TimeoutStartSec=45min
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
