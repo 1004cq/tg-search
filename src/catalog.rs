@@ -1,10 +1,17 @@
-use crate::meili::Meili;
+use crate::{
+    cache::{Cache, digest},
+    meili::Meili,
+};
 use anyhow::{Context, Result, bail, ensure};
 use postgres::{GenericClient, NoTls, types::ToSql};
 use r2d2_postgres::PostgresConnectionManager;
 use serde::Deserialize;
 use serde_json::json;
-use std::{thread, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering::Relaxed},
+    thread,
+    time::{Duration, Instant},
+};
 
 pub const KINDS: [&str; 8] = [
     "全部", "群组", "频道", "视频", "音乐", "电影", "新闻", "其他",
@@ -74,6 +81,7 @@ impl Resource {
 pub struct Catalog {
     pool: r2d2::Pool<PostgresConnectionManager<NoTls>>,
     pub engine: Option<Meili>,
+    pub cache: Arc<Cache>,
 }
 
 impl Catalog {
@@ -92,7 +100,11 @@ impl Catalog {
             .connection_timeout(std::time::Duration::from_secs(8))
             .build(manager)?;
         pool.get()?.batch_execute(include_str!("../schema.sql"))?;
-        Ok(Self { pool, engine: None })
+        Ok(Self {
+            pool,
+            engine: None,
+            cache: Arc::default(),
+        })
     }
 
     fn upsert(db: &mut impl GenericClient, r: &Resource) -> Result<()> {
@@ -146,29 +158,78 @@ impl Catalog {
     }
 
     pub fn search(&self, query: &str, kind: usize, page: usize) -> Result<Vec<Hit>> {
-        if kind >= KINDS.len() || page > 10000 {
-            bail!("无效分类或页码")
-        }
-        if let Some(engine) = &self.engine
-            && !query.trim().is_empty()
-            && query.chars().any(char::is_alphanumeric)
-            && !self.pending()?
-        {
-            match engine.search(query, kind, page) {
-                Ok(ids) => {
-                    // Keep the indexed ranking, but render authoritative PostgreSQL data.
-                    let rows = self.pool.get()?.query(
-                        "SELECT id,kind,url,title,description FROM resources
-                         WHERE id=ANY($1) ORDER BY array_position($1,id)",
-                        &[&ids],
-                    )?;
-                    if rows.len() == ids.len() && !self.pending()? {
-                        return Ok(rows.into_iter().map(hit).collect());
+        let start = Instant::now();
+        let result = self.lookup(query, kind, page);
+        self.cache.metrics.observe(start.elapsed(), result.is_err());
+        result
+    }
+
+    fn by_ids(&self, ids: &[i64]) -> Result<Vec<Hit>> {
+        let rows = self.pool.get()?.query(
+            "SELECT id,kind,url,title,description FROM resources
+             WHERE id=ANY($1) ORDER BY array_position($1,id)",
+            &[&ids],
+        )?;
+        Ok(rows.into_iter().map(hit).collect())
+    }
+
+    fn lookup(&self, query: &str, kind: usize, page: usize) -> Result<Vec<Hit>> {
+        ensure!(kind < KINDS.len() && page <= 10000, "无效分类或页码");
+        let engine = self
+            .engine
+            .as_ref()
+            .filter(|_| query.chars().any(char::is_alphanumeric));
+        let mut key = None;
+        let mut use_engine = false;
+        if self.cache.enabled() || engine.is_some() {
+            let state = self.pool.get()?.query_one(
+                "SELECT version::text, EXISTS(SELECT FROM search_outbox) FROM search_epoch",
+                &[],
+            )?;
+            let version: String = state.get(0);
+            use_engine = engine.is_some() && !state.get::<_, bool>(1);
+            if self.cache.enabled() {
+                let name = format!(
+                    "tg:results:{version}:{use_engine}:{kind}:{page}:{}",
+                    digest(query)
+                );
+                if let Some(ids) = self.cache.get(&name) {
+                    let hits = self.by_ids(&ids)?;
+                    if hits.len() == ids.len() {
+                        self.cache.metrics.cache_hits.fetch_add(1, Relaxed);
+                        return Ok(hits);
                     }
                 }
-                Err(e) => eprintln!("Meilisearch 查询失败，回退 PostgreSQL：{e}"),
+                self.cache.metrics.cache_misses.fetch_add(1, Relaxed);
+                key = Some(name);
             }
         }
+        let hits = if let Some(engine) = engine.filter(|_| use_engine) {
+            match engine.search(query, kind, page) {
+                Ok(ids) => {
+                    let hits = self.by_ids(&ids)?;
+                    if hits.len() != ids.len() || self.pending()? {
+                        return self.postgres_search(query, kind, page);
+                    }
+                    hits
+                }
+                Err(e) => {
+                    self.cache.metrics.meili_errors.fetch_add(1, Relaxed);
+                    eprintln!("Meilisearch 查询失败，回退 PostgreSQL：{e}");
+                    return self.postgres_search(query, kind, page);
+                }
+            }
+        } else {
+            self.postgres_search(query, kind, page)?
+        };
+        if let Some(key) = key {
+            let ids: Vec<_> = hits.iter().map(|h| h.id).collect();
+            self.cache.set(&key, &ids);
+        }
+        Ok(hits)
+    }
+
+    fn postgres_search(&self, query: &str, kind: usize, page: usize) -> Result<Vec<Hit>> {
         let limit = (PAGE + 1) as i64;
         let offset = (page * PAGE) as i64;
         let mut args: Vec<&(dyn ToSql + Sync)> = vec![&limit, &offset];
@@ -332,6 +393,7 @@ impl Catalog {
                         thread::sleep(Duration::from_millis(750));
                     }
                     Err(e) => {
+                        db.cache.metrics.sync_errors.fetch_add(1, Relaxed);
                         prepared = false;
                         eprintln!("索引同步失败，{delay} 秒后重试：{e}");
                         thread::sleep(Duration::from_secs(delay));
@@ -367,4 +429,51 @@ fn add_preserves_spaces() {
     let item = Resource::parse("视频 @Example Rust 教程 | 中文 介绍");
     assert_eq!(item.title, "Rust 教程");
     assert_eq!(item.description, "中文 介绍");
+}
+
+impl Catalog {
+    pub fn record_vote(&self, query: &str, user: i64, hits: &[Hit]) -> Result<()> {
+        let term = query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if term.len() > 60
+            || !(2..=24).contains(&term.chars().count())
+            || !term.chars().all(|c| c.is_alphabetic() || c == ' ')
+            || !hits
+                .iter()
+                .take(PAGE)
+                .any(|h| h.resource.title.to_lowercase().contains(&term))
+        {
+            return Ok(());
+        }
+        // A separate pseudonym for each term and UTC date. Never store the user ID.
+        let vote = "INSERT INTO search_votes(term,voter)
+            SELECT $1,encode(sha256(convert_to($1 || ':' || (now() AT TIME ZONE 'UTC')::date::text || ':' || $2,'UTF8')),'hex')
+            ON CONFLICT DO NOTHING";
+        self.pool
+            .get()?
+            .execute(vote, &[&term, &user.to_string()])?;
+        Ok(())
+    }
+
+    pub fn cleanup_votes(&self) -> Result<()> {
+        self.pool.get()?.execute(
+            "DELETE FROM search_votes WHERE day < (now() AT TIME ZONE 'UTC')::date",
+            &[],
+        )?;
+        Ok(())
+    }
+
+    pub fn hot(&self) -> Result<Vec<String>> {
+        let rows = self.pool.get()?.query(
+            "SELECT term FROM search_votes
+            WHERE day=(now() AT TIME ZONE 'UTC')::date
+            GROUP BY term HAVING count(*) >= 3
+            ORDER BY count(*) DESC,term LIMIT 10",
+            &[],
+        )?;
+        Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    }
 }

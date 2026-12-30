@@ -21,10 +21,25 @@ CREATE TABLE IF NOT EXISTS search_outbox (
     revision bigint GENERATED ALWAYS AS IDENTITY UNIQUE
 );
 
+-- Share a transactional cache namespace across bot processes.
+CREATE TABLE IF NOT EXISTS search_epoch (
+    singleton boolean PRIMARY KEY CHECK(singleton),
+    version uuid NOT NULL DEFAULT gen_random_uuid()
+);
+INSERT INTO search_epoch(singleton) VALUES(true) ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS search_votes (
+    day date NOT NULL DEFAULT ((now() AT TIME ZONE 'UTC')::date),
+    term text NOT NULL,
+    voter text NOT NULL,
+    PRIMARY KEY(day,term,voter)
+);
+
 CREATE OR REPLACE FUNCTION tg_enqueue_search() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO search_outbox(resource_id) VALUES (COALESCE(NEW.id, OLD.id))
     ON CONFLICT (resource_id) DO UPDATE SET revision = DEFAULT;
+    UPDATE search_epoch SET version=DEFAULT;
     RETURN NULL;
 END;
 $$;

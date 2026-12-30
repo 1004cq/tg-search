@@ -1,6 +1,8 @@
 mod bot;
+mod cache;
 mod catalog;
 mod meili;
+mod metrics;
 #[cfg(test)]
 mod tests;
 
@@ -76,6 +78,10 @@ fn run(db: Catalog) -> Result<()> {
         .as_str()
         .context("缺少机器人用户名")?
         .to_owned();
+    if let Ok(addr) = env::var("METRICS_ADDR") {
+        let local = db.cache.metrics.listen(addr.parse()?)?;
+        eprintln!("指标地址 http://{local}/metrics");
+    }
     db.start_worker();
     let mut bot = Bot::new(
         api,
@@ -85,9 +91,17 @@ fn run(db: Catalog) -> Result<()> {
         ids("CHANNEL_IDS")?,
     );
     eprintln!("@{name} 已启动，已收录 {} 条资源", bot.db.count()?);
+    let mut last_cleanup = None;
     let mut offset = 0i64;
     let mut delay = 1;
     loop {
+        let now = std::time::Instant::now();
+        if last_cleanup.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(3600)) {
+            if let Err(e) = bot.db.cleanup_votes() {
+                eprintln!("清理旧热搜失败：{e}")
+            }
+            last_cleanup = Some(now);
+        }
         let params = json!({
             "offset": offset, "timeout": 30, "limit": 30,
             "allowed_updates":["message","callback_query","inline_query","channel_post","edited_channel_post"]
@@ -129,6 +143,7 @@ fn main() -> Result<()> {
     }
     let mut db = Catalog::open(&env::var("DATABASE_URL").context("请在 .env 设置 DATABASE_URL")?)?;
     db.engine = meili::Meili::from_env()?;
+    db.cache = std::sync::Arc::new(cache::Cache::from_env()?);
     match args.first().map(String::as_str) {
         Some(action @ ("sync" | "reindex")) => {
             println!("已同步 {} 条变更", db.sync(action == "reindex")?);

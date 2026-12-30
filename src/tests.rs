@@ -89,7 +89,7 @@ fn exercise(db: Catalog) -> Result<()> {
         page["reply_markup"]["inline_keyboard"][2][0]["callback_data"],
         "9:0:0"
     );
-    bot.handle(&json!({"inline_query":{"id":"q","query":"rust","offset":"0"}}))?;
+    bot.handle(&json!({"inline_query":{"id":"q","from":{"id":7},"query":"rust","offset":"0"}}))?;
     let response = bot.api.last("answerInlineQuery");
     assert_eq!(response["results"].as_array().unwrap().len(), 5);
     assert_eq!(response["next_offset"], "1");
@@ -155,4 +155,117 @@ fn meili_sync_and_fallback() -> Result<()> {
         engine.drop_test_index()?;
     }
     result
+}
+
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn hot_and_limits() -> Result<()> {
+    with_db("hot", |mut db| {
+        db.cache = std::sync::Arc::new(cache::Cache::new("", 5, 0)?);
+        db.put(&Resource::parse("频道 @RustNews Rust 教程 | 私有词"))?;
+        let mut bot = Bot::new(Mock::default(), db, "testbot".into(), vec![8], vec![]);
+        let msg = |user, text: &str| {
+            json!({"update_id":user,"message":{
+            "from":{"id":user},"chat":{"id":user,"type":"private"},"text":text}})
+        };
+        for user in [1, 1, 2] {
+            bot.handle(&msg(user, "Rust"))?;
+        }
+        assert!(bot.db.hot()?.is_empty());
+        bot.handle(&msg(3, "RUST"))?;
+        for user in 1..=3 {
+            bot.handle(&msg(user, "私有词"))?;
+        }
+        assert_eq!(bot.db.hot()?, vec!["rust"]);
+        bot.handle(&msg(8, "/hot"))?;
+        let hot =
+            bot.api.last("sendMessage")["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                .clone();
+        assert_eq!(hot, "hot:rust");
+        bot.handle(
+            &json!({"update_id":123,"callback_query":{"id":"a","data":hot,
+            "message":{"chat":{"id":8},"message_id":22},"from":{"id":8}}}),
+        )?;
+        assert!(
+            bot.api.last("sendMessage")["text"]
+                .as_str()
+                .unwrap()
+                .contains("Rust 教程")
+        );
+        bot.handle(&msg(8, "/metrics"))?;
+        assert!(
+            bot.api.last("sendMessage")["text"]
+                .as_str()
+                .unwrap()
+                .contains("平均")
+        );
+        bot.handle(&msg(2, "/metrics"))?;
+        assert!(
+            !bot.api.last("sendMessage")["text"]
+                .as_str()
+                .unwrap()
+                .contains("平均")
+        );
+        bot.db.cache = std::sync::Arc::new(cache::Cache::new("", 1, 0)?);
+        bot.handle(&msg(5, "Rust"))?;
+        bot.handle(&json!({"callback_query":{"id":"q","from":{"id":5},"message":{"message_id":22,"chat":{"id":5}},"data":"5:2:0"}}))?;
+        assert!(
+            bot.api.last("answerCallbackQuery")["text"]
+                .as_str()
+                .unwrap()
+                .contains("频繁")
+        );
+        bot.handle(&json!({"inline_query":{"from":{"id":5},"id":"i","query":"Rust"}}))?;
+        assert_eq!(bot.api.last("answerInlineQuery")["results"], json!([]));
+        bot.handle(&msg(5, "/browse"))?;
+        assert!(
+            bot.api.last("sendMessage")["text"]
+                .as_str()
+                .unwrap()
+                .contains("频繁")
+        );
+        bot.db.cleanup_votes()?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires TEST_DATABASE_URL and REDIS_URL"]
+fn redis_cache_and_limits() -> Result<()> {
+    use std::sync::{Arc, atomic::Ordering::Relaxed};
+    dotenvy::dotenv().ok();
+    let url = env::var("REDIS_URL")?;
+    with_db("redis", |mut db| {
+        db.cache = Arc::new(cache::Cache::new(&url, 2, 60)?);
+        let first = db.cache.clone();
+        let second = cache::Cache::new(&url, 2, 60)?;
+        let user = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_micros() as i64;
+        assert!(first.allow(user));
+        assert!(second.allow(user));
+        assert!(!first.allow(user));
+        assert!(second.allow(user + 1));
+        db.put(&Resource::parse("频道 @DevNews Rust 教程"))?;
+        assert_eq!(db.search("Rust", 0, 0)?.len(), 1);
+        assert_eq!(db.search("Rust", 0, 0)?.len(), 1);
+        assert_eq!(first.metrics.cache_hits.load(Relaxed), 1);
+        assert!(db.search("Rust", 1, 0)?.is_empty());
+        assert!(db.search("Rust", 0, 1)?.is_empty());
+        assert_eq!(first.metrics.cache_misses.load(Relaxed), 3);
+        db.put(&Resource::parse("群组 @DevNews 其他内容"))?;
+        assert!(db.search("Rust", 0, 0)?.is_empty());
+        db.put(&Resource::parse("群组 @DevNews Rust 教程"))?;
+        assert_eq!(db.search("Rust", 0, 0)?.len(), 1);
+        db.remove("@DevNews")?;
+        assert!(db.search("Rust", 0, 0)?.is_empty());
+        assert_eq!(first.metrics.redis_errors.load(Relaxed), 0);
+        db.cache = Arc::new(cache::Cache::new("redis://127.0.0.1:1/", 1, 60)?);
+        assert!(db.cache.allow(4));
+        assert!(!db.cache.allow(4));
+        db.put(&Resource::parse("频道 @DevNews Rust 教程"))?;
+        assert_eq!(db.search("Rust", 0, 0)?.len(), 1);
+        assert_eq!(db.cache.metrics.redis_errors.load(Relaxed), 1);
+        Ok(())
+    })
 }

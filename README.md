@@ -1,6 +1,6 @@
 # tg-search
 
-用 Rust、PostgreSQL 和 Meilisearch 构建的中文 Telegram 资源搜索机器人。用户在私聊发送关键词，或在群聊使用 `/search Rust 教程`，可以按分类筛选、翻页并打开原始链接。
+用 Rust、PostgreSQL、Meilisearch 和 Redis 构建的中文 Telegram 资源搜索机器人。用户在私聊发送关键词，或在群聊使用 `/search Rust 教程`，可以按分类筛选、翻页并打开原始链接。
 
 搜索范围是你维护的资源库。Telegram Bot API 没有全站搜索接口，项目也没有接入 @kuai 的数据。资源来自管理员添加、JSON 导入和已授权公开频道的新帖。参考 [Telegram Bot FAQ](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get)。
 
@@ -59,18 +59,58 @@ Meilisearch 仅绑定本机端口，数据存储在 meilidata 卷中。应用和
 docker compose exec -T db psql -U tg_search -c 'SELECT count(*) FROM search_outbox'
 ```
 
+## 缓存、限流和热搜
+
+Redis 可选。使用 `openssl rand -hex 32` 生成独立密码，在 .env 中设置以下变量。用已有 .env 时请合并配置，避免重复定义。
+
+```dotenv
+REDIS_PASSWORD=替换为随机十六进制密码
+REDIS_URL=redis://:${REDIS_PASSWORD}@127.0.0.1:6379/0
+CACHE_TTL_SECONDS=60
+SEARCHES_PER_MINUTE=30
+METRICS_ADDR=127.0.0.1:9108
+```
+
+完成 PostgreSQL、Meilisearch 和 Redis 配置后，可用以下命令启动全部服务。单独启用 Redis 时只需运行 `docker compose --profile cache up -d --wait db redis` 再启动应用。
+
+```bash
+docker compose --profile cache --profile search up -d --wait
+cargo run --locked -- sync
+cargo run --locked -- run
+```
+
+- **缓存**。Redis 只保存结果 ID，键按数据库版本、搜索引擎、分类、页码和查询摘要区分。资源增删改会在同一事务内切换版本，旧缓存按 TTL 过期。缓存秒数可设为 0–3600，0 表示禁用结果缓存。命中后仍需访问 PostgreSQL。Compose 仅在本机暴露 Redis，使用 128 MB 内存上限和 LRU 淘汰，不持久化。建议每个机器人使用独立 Redis 库。
+- **限流**。每位用户每个自然分钟默认 30 次。私聊、群聊、热搜、翻页、分类和内联请求共享计数。Redis 通过原子操作跨进程计数，本地同时维护计数。Redis 未配置或请求失败时使用进程内限流，跳过结果缓存。连接失败后 3 秒再试。多实例降级期间各自计数，重启会重置本地计数。
+- **热搜**。发送 `/hot` 查看 UTC 当天前 10 个搜索词，点击按钮即可搜索。仅统计首次发起搜索的请求，不计翻页、分类和内联输入。候选词需出现在首页公开标题中，转小写后仅含文字与空格，长度 2–24 字且最多 60 字节。同一用户同一词每天只计一次，至少 3 位用户搜索后上榜。PostgreSQL 保存候选词、日期和按日期及词区分的用户 ID 摘要。摘要是假名化数据，数据库仍需限制访问。机器人启动后每小时清理过期记录。
+
+## 性能监控
+
+管理员私聊发送 `/metrics` 可查看本进程的搜索次数、平均耗时、失败率、缓存命中、限流和后端错误。配置 METRICS_ADDR 后，`run` 还会在本地回环地址提供 Prometheus 端点。未配置时不开 HTTP 端口。
+
+```bash
+curl -fsS http://127.0.0.1:9108/metrics
+```
+
+搜索计时包括缓存、搜索引擎和数据库查询，不含 Telegram 网络往返。Meilisearch 失败但 PostgreSQL 回退成功时仅增加引擎错误计数。指标不包含用户或查询标签。可用以下 PromQL 查看最近五分钟的延迟和失败率。
+
+```promql
+histogram_quantile(0.95, sum by (le) (rate(tg_search_seconds_bucket[5m])))
+100 * sum(increase(tg_search_failures_total[5m])) / clamp_min(sum(increase(tg_searches_total[5m])), 1)
+```
+
 ## 使用
 
 | 操作 | 用法 |
 | --- | --- |
 | 私聊搜索 | 直接发文字，最多 100 字、10 个词 |
 | 群聊搜索 | `/search 关键词` 或 `/search@你的机器人用户名 关键词`，普通聊天不会被收录 |
-| 浏览和统计 | `/browse`、`/stats` |
+| 浏览、热搜和统计 | `/browse`、`/hot`、`/stats` |
+| 管理员私聊监控 | `/metrics` |
 | 帮助和个人 ID | `/help`、私聊 `/id` |
 | 管理员私聊收录 | `/add 频道 @BotNews Telegram Bot News \| 机器人开发和接口更新` |
 | 管理员私聊删除 | `/del https://t.me/BotNews` |
 
-每页 5 条。按钮仅对原发起人有效，搜索会话保留在进程内，最长 30 分钟，容量 4096 个，重启后请重新搜索。内联结果由 Telegram 缓存 15 秒。
+每页 5 条。分类和翻页按钮仅对原发起人有效，搜索会话保留在进程内，最长 30 分钟，容量 4096 个，重启后请重新搜索。内联结果按用户返回，Telegram 端缓存时间设为 0。
 
 分类支持群组、频道、视频、音乐、电影、新闻、其他。标题限 1–100 字，简介可省略，最多 1000 字。支持 @用户名、公开频道或群组链接、公开帖子链接。只校验格式，收录前请核对链接归属和可访问性。
 
@@ -104,4 +144,10 @@ export TEST_DATABASE_URL="postgresql://tg_search:$(sed -n 's/^POSTGRES_PASSWORD=
 cargo test --locked postgres_and_bot -- --ignored
 # 已启用 Meilisearch 时，使用临时索引验证同义词、更新、删除、重建和回退
 cargo test --locked meili_sync_and_fallback -- --ignored
+# 仅需 PostgreSQL 即可验证热搜和本地限流
+cargo test --locked hot_and_limits -- --ignored
+# 配置并启动 Redis 后验证跨连接限流、缓存和故障降级
+cargo test --locked redis_cache_and_limits -- --ignored
+# 同时启用全部服务后执行完整测试
+cargo test --locked -- --include-ignored --test-threads=1
 ```
