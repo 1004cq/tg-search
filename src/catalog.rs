@@ -1,7 +1,10 @@
+use crate::meili::Meili;
 use anyhow::{Context, Result, bail, ensure};
 use postgres::{GenericClient, NoTls, types::ToSql};
 use r2d2_postgres::PostgresConnectionManager;
 use serde::Deserialize;
+use serde_json::json;
+use std::{thread, time::Duration};
 
 pub const KINDS: [&str; 8] = [
     "全部", "群组", "频道", "视频", "音乐", "电影", "新闻", "其他",
@@ -67,7 +70,11 @@ impl Resource {
     }
 }
 
-pub struct Catalog(r2d2::Pool<PostgresConnectionManager<NoTls>>);
+#[derive(Clone)]
+pub struct Catalog {
+    pool: r2d2::Pool<PostgresConnectionManager<NoTls>>,
+    pub engine: Option<Meili>,
+}
 
 impl Catalog {
     pub fn open(url: &str) -> Result<Self> {
@@ -85,7 +92,7 @@ impl Catalog {
             .connection_timeout(std::time::Duration::from_secs(8))
             .build(manager)?;
         pool.get()?.batch_execute(include_str!("../schema.sql"))?;
-        Ok(Self(pool))
+        Ok(Self { pool, engine: None })
     }
 
     fn upsert(db: &mut impl GenericClient, r: &Resource) -> Result<()> {
@@ -100,19 +107,21 @@ impl Catalog {
             "INSERT INTO resources(kind,url,title,description)
             VALUES($1,$2,$3,$4) ON CONFLICT(url) DO UPDATE SET
             kind=excluded.kind,title=excluded.title,description=excluded.description,
-            updated=clock_timestamp()",
+            updated=clock_timestamp()
+            WHERE (resources.kind,resources.title,resources.description)
+              IS DISTINCT FROM (excluded.kind,excluded.title,excluded.description)",
             &[&r.kind, &url, &title, &r.description],
         )?;
         Ok(())
     }
 
     pub fn put(&self, r: &Resource) -> Result<()> {
-        Self::upsert(&mut *self.0.get()?, r)
+        Self::upsert(&mut *self.pool.get()?, r)
     }
 
     pub fn import(&self, json: &str) -> Result<usize> {
         let items: Vec<Resource> = serde_json::from_str(json)?;
-        let mut db = self.0.get()?;
+        let mut db = self.pool.get()?;
         let mut tx = db.transaction()?;
         for (i, item) in items.iter().enumerate() {
             Self::upsert(&mut tx, item).with_context(|| format!("第 {} 条", i + 1))?;
@@ -122,7 +131,7 @@ impl Catalog {
     }
 
     pub fn remove(&self, url: &str) -> Result<bool> {
-        Ok(self.0.get()?.execute(
+        Ok(self.pool.get()?.execute(
             "DELETE FROM resources WHERE url=$1",
             &[&normalize_url(url)?],
         )? > 0)
@@ -130,7 +139,7 @@ impl Catalog {
 
     pub fn count(&self) -> Result<i64> {
         Ok(self
-            .0
+            .pool
             .get()?
             .query_one("SELECT count(*) FROM resources", &[])?
             .get(0))
@@ -139,6 +148,26 @@ impl Catalog {
     pub fn search(&self, query: &str, kind: usize, page: usize) -> Result<Vec<Hit>> {
         if kind >= KINDS.len() || page > 10000 {
             bail!("无效分类或页码")
+        }
+        if let Some(engine) = &self.engine
+            && !query.trim().is_empty()
+            && query.chars().any(char::is_alphanumeric)
+            && !self.pending()?
+        {
+            match engine.search(query, kind, page) {
+                Ok(ids) => {
+                    // Keep the indexed ranking, but render authoritative PostgreSQL data.
+                    let rows = self.pool.get()?.query(
+                        "SELECT id,kind,url,title,description FROM resources
+                         WHERE id=ANY($1) ORDER BY array_position($1,id)",
+                        &[&ids],
+                    )?;
+                    if rows.len() == ids.len() && !self.pending()? {
+                        return Ok(rows.into_iter().map(hit).collect());
+                    }
+                }
+                Err(e) => eprintln!("Meilisearch 查询失败，回退 PostgreSQL：{e}"),
+            }
         }
         let limit = (PAGE + 1) as i64;
         let offset = (page * PAGE) as i64;
@@ -170,19 +199,147 @@ impl Catalog {
             sql.push_str(" ORDER BY");
         }
         sql.push_str(" updated DESC,id DESC LIMIT $1 OFFSET $2");
-        let rows = self.0.get()?.query(&sql, &args)?;
-        Ok(rows
-            .into_iter()
-            .map(|row| Hit {
-                id: row.get(0),
-                resource: Resource {
-                    kind: row.get(1),
-                    url: row.get(2),
-                    title: row.get(3),
-                    description: row.get(4),
-                },
-            })
-            .collect())
+        let rows = self.pool.get()?.query(&sql, &args)?;
+        Ok(rows.into_iter().map(hit).collect())
+    }
+}
+
+fn hit(row: postgres::Row) -> Hit {
+    Hit {
+        id: row.get(0),
+        resource: Resource {
+            kind: row.get(1),
+            url: row.get(2),
+            title: row.get(3),
+            description: row.get(4),
+        },
+    }
+}
+
+impl Catalog {
+    fn pending(&self) -> Result<bool> {
+        Ok(self
+            .pool
+            .get()?
+            .query_one("SELECT EXISTS(SELECT FROM search_outbox)", &[])?
+            .get(0))
+    }
+
+    fn prepare(&self, reindex: bool) -> Result<()> {
+        let engine = self.engine.as_ref().context("请先配置 MEILI_URL")?;
+        let missing = !engine.exists()?;
+        if missing || reindex {
+            self.pool.get()?.execute(
+                "INSERT INTO search_outbox(resource_id) SELECT id FROM resources
+                ON CONFLICT(resource_id) DO NOTHING",
+                &[],
+            )?;
+        }
+        engine.configure(missing)
+    }
+
+    fn batch(&self) -> Result<usize> {
+        let engine = self.engine.as_ref().context("请先配置 MEILI_URL")?;
+        let mut conn = self.pool.get()?;
+        let mut tx = conn.transaction()?;
+        // Serialize publishers, but never lock a resource or queue row during HTTP.
+        let locked: bool = tx
+            .query_one(
+                "SELECT pg_try_advisory_xact_lock('search_outbox'::regclass::oid::bigint)",
+                &[],
+            )?
+            .get(0);
+        if !locked {
+            bail!("另一同步任务正在运行")
+        }
+        let rows = tx.query(
+            "SELECT q.revision,q.resource_id,r.kind,r.url,r.title,r.description,
+                (extract(epoch FROM r.updated)*1000000)::bigint
+            FROM search_outbox q LEFT JOIN resources r ON q.resource_id=r.id
+            ORDER BY q.revision LIMIT 256",
+            &[],
+        )?;
+        let mut docs = vec![];
+        let mut deletes = vec![];
+        let mut revisions = vec![];
+        for row in rows {
+            revisions.push(row.get::<_, i64>(0));
+            let id = row.get::<_, i64>(1);
+            if let Some(kind) = row.get::<_, Option<String>>(2) {
+                let url = row.get::<_, String>(3);
+                docs.push(json!({"id":id,"kind":kind,
+                    "username":url.trim_start_matches("https://t.me/"),
+                    "title":row.get::<_,String>(4),"description":row.get::<_,String>(5),
+                    "updated":row.get::<_,i64>(6)}));
+            } else {
+                deletes.push(id);
+            }
+        }
+        // A POST to a removed index can silently create a partial replacement.
+        ensure!(engine.exists()?, "搜索索引已丢失，需要重新初始化");
+        engine.apply(&docs, &deletes)?;
+        if !revisions.is_empty() {
+            // Concurrent updates have different revisions and must be replayed.
+            tx.execute(
+                "DELETE FROM search_outbox WHERE revision=ANY($1)",
+                &[&revisions],
+            )?;
+        }
+        tx.commit()?;
+        Ok(revisions.len())
+    }
+
+    pub fn sync(&self, reindex: bool) -> Result<usize> {
+        self.prepare(reindex)?;
+        self.drain_queue()
+    }
+
+    fn drain_queue(&self) -> Result<usize> {
+        let mut total = 0;
+        while self.pending()? {
+            total += self.batch()?;
+        }
+        Ok(total)
+    }
+
+    pub fn start_worker(&self) {
+        if self.engine.is_none() {
+            return;
+        }
+        let db = self.clone();
+        thread::spawn(move || {
+            let mut prepared = false;
+            let mut checked = std::time::Instant::now();
+            let mut delay = 1;
+            loop {
+                if checked.elapsed() >= Duration::from_secs(60) {
+                    prepared = prepared
+                        && db
+                            .engine
+                            .as_ref()
+                            .is_some_and(|m| m.exists().unwrap_or(false));
+                    checked = std::time::Instant::now();
+                }
+                let result = if prepared {
+                    db.drain_queue()
+                } else {
+                    db.sync(false)
+                };
+                match result {
+                    Ok(_) => {
+                        prepared = true;
+                        delay = 1;
+                        thread::sleep(Duration::from_millis(750));
+                    }
+                    Err(e) => {
+                        prepared = false;
+                        eprintln!("索引同步失败，{delay} 秒后重试：{e}");
+                        thread::sleep(Duration::from_secs(delay));
+                        delay = (delay * 2).min(60);
+                    }
+                }
+            }
+        });
     }
 }
 

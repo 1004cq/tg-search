@@ -1,0 +1,17 @@
+{
+  "searchableAttributes": ["title", "description", "username"],
+  "filterableAttributes": ["kind"],
+  "localizedAttributes": [
+    {"attributePatterns": ["title", "description"], "locales": ["cmn", "eng"]}
+  ],
+  "rankingRules": [
+    "words", "typo", "proximity", "attribute", "exactness", "updated:desc", "id:desc"
+  ],
+  "synonyms": {
+    "机器人": ["bot"],
+    "bot": ["机器人"],
+    "教程": ["教学"],
+    "教学": ["教程"]
+  },
+  "pagination": {"maxTotalHits": 50005}
+}

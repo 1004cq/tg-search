@@ -22,9 +22,13 @@ impl Mock {
 #[test]
 #[ignore = "requires TEST_DATABASE_URL"]
 fn postgres_and_bot() -> Result<()> {
+    with_db("bot", exercise)
+}
+
+fn with_db(label: &str, exercise: impl FnOnce(Catalog) -> Result<()>) -> Result<()> {
     let mut config = env::var("TEST_DATABASE_URL")?.parse::<postgres::Config>()?;
     let mut conn = config.connect(postgres::NoTls)?;
-    let schema = format!("tg_test_{}", std::process::id());
+    let schema = format!("tg_test_{label}_{}", std::process::id());
     conn.batch_execute(&format!(
         "CREATE EXTENSION IF NOT EXISTS pg_trgm; CREATE SCHEMA {schema}"
     ))?;
@@ -90,4 +94,65 @@ fn exercise(db: Catalog) -> Result<()> {
     assert_eq!(response["results"].as_array().unwrap().len(), 5);
     assert_eq!(response["next_offset"], "1");
     Ok(())
+}
+
+#[test]
+#[ignore = "requires TEST_DATABASE_URL, MEILI_URL and MEILI_MASTER_KEY"]
+fn meili_sync_and_fallback() -> Result<()> {
+    dotenvy::dotenv().ok();
+    let index = format!(
+        "tg_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_micros()
+    );
+    let engine = meili::Meili::new(
+        &env::var("MEILI_URL")?,
+        env::var("MEILI_MASTER_KEY")?,
+        index.clone(),
+    )?;
+    let result = with_db("meili", |mut db| {
+        db.engine = Some(engine.clone());
+        let item = Resource::parse("频道 @TestChannel 机器人开发教程");
+        db.put(&item)?;
+        db.put(&item)?;
+        assert_eq!(db.sync(false)?, 1);
+        db.put(&item)?;
+        assert_eq!(db.sync(false)?, 0);
+        assert!(db.import(r#"[{"kind":"音乐","title":"test","url":"@testing"},{"kind":"invalid","title":"bad","url":"@testing"}]"#).is_err());
+        assert_eq!(db.sync(false)?, 0);
+        assert_eq!(engine.search("开发", 2, 0)?.len(), 1);
+        assert_eq!(db.search("教学", 0, 0)?.len(), 1);
+        assert_eq!(db.search("bot", 0, 0)?.len(), 1);
+        assert!(db.search("教学", 3, 0)?.is_empty());
+        let bad = meili::Meili::new("http://127.0.0.1:1", "fake".into(), index)?;
+        db.engine = Some(bad);
+        assert_eq!(db.search("机器人", 0, 0)?.len(), 1);
+        db.put(&Resource::parse("视频 @TestChannel Rust 入门"))?;
+        assert!(db.sync(false).is_err());
+        db.engine = Some(engine.clone());
+        assert_eq!(db.search("入门", 3, 0)?.len(), 1);
+        assert_eq!(db.sync(false)?, 1);
+        assert!(engine.search("机器人", 0, 0)?.is_empty());
+        assert_eq!(engine.search("Rust", 3, 0)?.len(), 1);
+        for n in 1..=6 {
+            db.put(&Resource::parse(&format!(
+                "群组 @TestChannel/{n} Rust 项目"
+            )))?;
+        }
+        assert_eq!(db.sync(false)?, 6);
+        assert_eq!(engine.search("Rust", 1, 1)?.len(), 1);
+        assert_eq!(db.sync(true)?, 7);
+        engine.drop_test_index()?;
+        assert_eq!(db.sync(false)?, 7);
+        assert!(db.remove("@TestChannel")?);
+        assert_eq!(db.sync(false)?, 1);
+        assert!(engine.search("Rust", 3, 0)?.is_empty());
+        Ok(())
+    });
+    if engine.exists()? {
+        engine.drop_test_index()?;
+    }
+    result
 }

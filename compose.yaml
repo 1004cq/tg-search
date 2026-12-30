@@ -14,5 +14,22 @@ services:
       interval: 3s
       timeout: 3s
       retries: 20
+  meili:
+    image: getmeili/meilisearch:v1.15.2
+    profiles: [search]
+    environment:
+      MEILI_ENV: production
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-}
+      MEILI_NO_ANALYTICS: "true"
+    ports:
+      - "127.0.0.1:7700:7700"
+    volumes:
+      - meilidata:/meili_data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:7700/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 volumes:
   pgdata:
+  meilidata:

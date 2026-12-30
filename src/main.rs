@@ -1,5 +1,6 @@
 mod bot;
 mod catalog;
+mod meili;
 #[cfg(test)]
 mod tests;
 
@@ -75,6 +76,7 @@ fn run(db: Catalog) -> Result<()> {
         .as_str()
         .context("缺少机器人用户名")?
         .to_owned();
+    db.start_worker();
     let mut bot = Bot::new(
         api,
         db,
@@ -120,11 +122,17 @@ fn main() -> Result<()> {
     }
     let args: Vec<_> = env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
-        println!("tg-search [run | import <file.json> | search [关键词 ...] | stats]");
+        println!(
+            "tg-search [run | import <file.json> | search [关键词 ...] | stats | sync | reindex]"
+        );
         return Ok(());
     }
-    let db = Catalog::open(&env::var("DATABASE_URL").context("请在 .env 设置 DATABASE_URL")?)?;
+    let mut db = Catalog::open(&env::var("DATABASE_URL").context("请在 .env 设置 DATABASE_URL")?)?;
+    db.engine = meili::Meili::from_env()?;
     match args.first().map(String::as_str) {
+        Some(action @ ("sync" | "reindex")) => {
+            println!("已同步 {} 条变更", db.sync(action == "reindex")?);
+        }
         None | Some("run") => run(db)?,
         Some("import") => {
             let path = args.get(1).context("用法 tg-search import <file.json>")?;

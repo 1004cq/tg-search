@@ -1,6 +1,6 @@
 # tg-search
 
-用 Rust 和 PostgreSQL 构建的中文 Telegram 资源搜索机器人。用户在私聊发送关键词，或在群聊使用 `/search Rust 教程`，可以按分类筛选、翻页并打开原始链接。
+用 Rust、PostgreSQL 和 Meilisearch 构建的中文 Telegram 资源搜索机器人。用户在私聊发送关键词，或在群聊使用 `/search Rust 教程`，可以按分类筛选、翻页并打开原始链接。
 
 搜索范围是你维护的资源库。Telegram Bot API 没有全站搜索接口，项目也没有接入 @kuai 的数据。资源来自管理员添加、JSON 导入和已授权公开频道的新帖。参考 [Telegram Bot FAQ](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get)。
 
@@ -16,7 +16,7 @@ cargo run --locked -- import resources.example.json
 cargo run --locked -- search 机器人
 ```
 
-最后一条应返回 Telegram Bot News。以上步骤无需 Telegram Token。Compose 只启动数据库，端口绑定到 127.0.0.1，数据保存在 pgdata 卷。修改 .env 不会改变既有数据库的密码。
+最后一条应返回 Telegram Bot News。以上步骤无需 Telegram Token。上面的命令只启动 PostgreSQL，端口绑定到 127.0.0.1，数据保存在 pgdata 卷。修改 .env 不会改变既有数据库的密码。
 
 1. 在 [@BotFather](https://t.me/BotFather) 运行 `/newbot`，将 Token 填入本地 .env 的 `BOT_TOKEN`，不要提交或公开它。
 2. 执行 `cargo run --locked -- run`。私聊机器人发送 `/start`、`机器人` 或 `/browse`。
@@ -24,6 +24,40 @@ cargo run --locked -- search 机器人
 4. 如需内联搜索，在 BotFather 用 `/setinline` 开启，随后在任意聊天输入 `@你的机器人用户名 关键词`，点击结果即可分享。
 
 机器人采用长轮询，无需公网入站端口。一个 Token 同时只运行一个轮询实例。若此前设置过 webhook，请先在原部署中停用它。发布构建可用 `cargo build --release --locked`，从项目根目录执行 `./target/release/tg-search`。
+
+## 启用 Meilisearch
+
+先完成上面的 PostgreSQL 配置。旧版用户可以直接沿用原来的 .env 和数据库，首次运行新版程序会自动创建 Outbox 并将已有资源加入同步队列。
+
+在 .env 中启用以下两行。使用 `openssl rand -hex 32` 生成独立的密钥，替换示例值。已有密钥时沿用原值。
+
+```dotenv
+MEILI_URL=http://127.0.0.1:7700
+MEILI_MASTER_KEY=替换为生成的随机密钥
+```
+
+```bash
+docker compose --profile search up -d --wait db meili
+cargo run --locked -- sync
+cargo run --locked -- search 开发
+cargo run --locked -- run
+```
+
+Meilisearch 仅绑定本机端口，数据存储在 meilidata 卷中。应用和容器使用同一个密钥。每个 PostgreSQL 资源库请使用独立的 Meilisearch 实例，程序管理的索引名为 `tg_resources`。连接远程实例时使用 HTTPS。删除或注释 MEILI_URL 即可切回 PostgreSQL 模式。
+
+### 同步与故障恢复
+
+- PostgreSQL 保存资源。触发器在同一事务中写入 search_outbox，失败时一起回滚。同一资源的多次操作合并为最新版本，重复导入相同内容不会刷新时间或触发同步。
+- `run` 在后台线程自动同步，每批最多 256 条。收到 Meilisearch 异步任务的成功状态后，才移除该批对应版本的队列记录。同步期间的编辑会保留到下一批。失败会按 1 至 60 秒的间隔指数退避重试。
+- `sync` 适合未启动机器人的场景，执行一次配置和增量同步，无需 Bot Token。索引不存在时自动补齐全部资源。`reindex` 重新推送所有现存资源，保留索引和待处理删除任务，不清除外部写入的文档。
+- 搜索使用 Meilisearch 返回的 ID 排序，从 PostgreSQL 取回展示内容。队列积压、引擎超时或请求失败时回退 PostgreSQL。浏览最新和纯符号搜索也直接查 PostgreSQL。单库模式下变更仍会入队，按资源 ID 合并。
+- [search-settings.json](search-settings.json) 定义中英文分词、同义词、分类过滤和排序。优先考虑匹配词数、拼写、词距、字段和精确度，同分时优先展示更新的内容。修改配置后重新编译并执行 `sync`。回退期间仅按字面子串匹配，排序和结果可能不同。
+
+查看待同步记录数：
+
+```bash
+docker compose exec -T db psql -U tg_search -c 'SELECT count(*) FROM search_outbox'
+```
 
 ## 使用
 
@@ -54,7 +88,7 @@ cargo run --locked -- search 机器人
 
 可直接设置 `DATABASE_URL` 连接已有 PostgreSQL，跳过 Compose。当前数据库连接使用 NoTls，仅用于本地或受保护的隧道。首次启动应用会执行 schema.sql，需要建表和安装 pg_trgm 的权限，或由 DBA 预装扩展。
 
-搜索在标题、简介和链接路径中匹配全部关键词，忽略大小写，优先展示标题完全匹配、前缀匹配，再按更新时间倒序。使用 PostgreSQL GIN 和 pg_trgm。短于三个字符的词也可搜索，但可能扫描全表。当前采用单进程串行处理，适合小规模部署，尚未做高并发压测。
+PostgreSQL 模式在标题、简介和链接路径中匹配全部关键词，忽略大小写，优先展示标题完全匹配、前缀匹配，再按更新时间倒序。使用 PostgreSQL GIN 和 pg_trgm。短于三个字符的词也可搜索，但可能扫描全表。Telegram 更新仍串行处理，索引同步在独立线程运行，适合小规模部署，尚未做高并发压测。
 
 ```bash
 cargo fmt --check
@@ -67,5 +101,7 @@ cargo test --locked
 ```bash
 docker compose exec -T db createdb -U tg_search tg_search_test
 export TEST_DATABASE_URL="postgresql://tg_search:$(sed -n 's/^POSTGRES_PASSWORD=//p' .env)@127.0.0.1:5432/tg_search_test"
-cargo test --locked -- --include-ignored
+cargo test --locked postgres_and_bot -- --ignored
+# 已启用 Meilisearch 时，使用临时索引验证同义词、更新、删除、重建和回退
+cargo test --locked meili_sync_and_fallback -- --ignored
 ```
