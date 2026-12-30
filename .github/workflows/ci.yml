@@ -1,0 +1,40 @@
+name: Test and package
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up isolated dependencies
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          umask 077
+          printf 'POSTGRES_PASSWORD=%s\nREDIS_PASSWORD=%s\nMEILI_MASTER_KEY=%s\n' "$(openssl rand -hex 20)" "$(openssl rand -hex 20)" "$(openssl rand -hex 20)" > .env
+          docker compose --profile cache --profile search up -d --wait
+          docker compose exec -T db createdb -U tg_search tg_search_test
+      - name: Check and test
+        run: |
+          set -a
+          source .env
+          set +a
+          export TEST_DATABASE_URL="postgresql://tg_search:$POSTGRES_PASSWORD@127.0.0.1:5432/tg_search_test"
+          export REDIS_URL="redis://:$REDIS_PASSWORD@127.0.0.1:6379/0"
+          export MEILI_URL=http://127.0.0.1:7700
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked -- --include-ignored --test-threads=1
+      - name: Build and smoke test container
+        run: |
+          docker build -t tg-search:ci .
+          docker run --rm tg-search:ci --help
+          docker save tg-search:ci | gzip > tg-search-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: tg-search-container
+          path: tg-search-image.tar.gz
+          retention-days: 7
