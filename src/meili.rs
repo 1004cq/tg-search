@@ -1,14 +1,12 @@
-use crate::catalog::{KINDS, PAGE};
+use crate::catalog::KINDS;
+#[cfg(test)]
+use crate::catalog::PAGE;
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{
-    Method, StatusCode,
-    blocking::{Client, RequestBuilder},
-};
+use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env,
-    thread::sleep,
     time::{Duration, Instant},
 };
 
@@ -17,6 +15,7 @@ pub struct Meili {
     client: Client,
     base: String,
     key: String,
+    search_key: String,
     pub index: String,
 }
 
@@ -35,8 +34,18 @@ impl Meili {
         if url.trim().is_empty() {
             return Ok(None);
         }
-        let key = env::var("MEILI_MASTER_KEY").context("请配置 MEILI_MASTER_KEY")?;
-        Self::new(&url, key, "tg_resources".into()).map(Some)
+        let key = env::var("MEILI_WRITE_KEY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| env::var("MEILI_MASTER_KEY").ok())
+            .context("请配置 MEILI_WRITE_KEY")?;
+        let mut engine = Self::new(&url, key, "tg_resources".into())?;
+        if let Ok(key) = env::var("MEILI_SEARCH_KEY")
+            && !key.is_empty()
+        {
+            engine.search_key = key;
+        }
+        Ok(Some(engine))
     }
 
     pub fn new(url: &str, key: String, index: String) -> Result<Self> {
@@ -58,6 +67,7 @@ impl Meili {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             base: url.as_str().trim_end_matches('/').to_string(),
+            search_key: key.clone(),
             key,
             index,
         })
@@ -66,13 +76,18 @@ impl Meili {
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         self.client
             .request(method, format!("{}/{}", self.base, path))
-            .bearer_auth(&self.key)
+            .bearer_auth(if path.ends_with("/search") {
+                &self.search_key
+            } else {
+                &self.key
+            })
     }
 
-    pub fn exists(&self) -> Result<bool> {
+    pub async fn exists(&self) -> Result<bool> {
         let res = self
             .request(Method::GET, &format!("indexes/{}", self.index))
-            .send()?;
+            .send()
+            .await?;
         if res.status() == StatusCode::NOT_FOUND {
             return Ok(false);
         }
@@ -81,8 +96,8 @@ impl Meili {
     }
 
     // A 202 response only queues a task. Acknowledge the outbox after completion.
-    fn task(&self, req: RequestBuilder) -> Result<()> {
-        let task: Value = req.send()?.error_for_status()?.json()?;
+    async fn task(&self, req: RequestBuilder) -> Result<()> {
+        let task: Value = req.send().await?.error_for_status()?.json().await?;
         let uid = task["taskUid"]
             .as_u64()
             .context("缺少 Meilisearch 任务 ID")?;
@@ -90,9 +105,11 @@ impl Meili {
         loop {
             let state: Value = self
                 .request(Method::GET, &format!("tasks/{uid}"))
-                .send()?
+                .send()
+                .await?
                 .error_for_status()?
-                .json()?;
+                .json()
+                .await?;
             match state["status"].as_str() {
                 Some("succeeded") => return Ok(()),
                 Some("enqueued" | "processing") => {}
@@ -102,40 +119,54 @@ impl Meili {
                 start.elapsed() < Duration::from_secs(60),
                 "Meilisearch 任务 {uid} 超时"
             );
-            sleep(Duration::from_millis(100));
+            tokio::time::sleep(Duration::from_millis(75)).await;
         }
     }
 
-    pub fn configure(&self, missing: bool) -> Result<()> {
+    pub async fn configure(&self, missing: bool, settings: &Value) -> Result<()> {
         if missing {
             self.task(
                 self.request(Method::POST, "indexes")
                     .json(&json!({"uid":self.index,"primaryKey":"id"})),
-            )?;
+            )
+            .await?;
         }
-        let settings: Value = serde_json::from_str(include_str!("../search-settings.json"))?;
+
         self.task(
             self.request(Method::PATCH, &format!("indexes/{}/settings", self.index))
                 .json(&settings),
         )
+        .await
     }
 
-    pub fn apply(&self, docs: &[Value], deletes: &[i64]) -> Result<()> {
+    pub async fn apply(&self, docs: &[Value], deletes: &[i64]) -> Result<()> {
         let path = format!("indexes/{}/documents", self.index);
         if !docs.is_empty() {
-            self.task(self.request(Method::POST, &path).json(docs))?;
+            self.task(self.request(Method::POST, &path).json(docs))
+                .await?;
         }
         if !deletes.is_empty() {
             self.task(
                 self.request(Method::POST, &format!("{path}/delete-batch"))
                     .json(deletes),
-            )?;
+            )
+            .await?;
         }
         Ok(())
     }
 
-    pub fn search(&self, query: &str, kind: usize, page: usize) -> Result<Vec<i64>> {
-        let mut data = json!({"q":query,"offset":PAGE*page,"limit":PAGE+1,
+    #[cfg(test)]
+    pub async fn search(&self, query: &str, kind: usize, page: usize) -> Result<Vec<i64>> {
+        self.candidates(query, kind, page * PAGE, PAGE + 1).await
+    }
+    pub async fn candidates(
+        &self,
+        query: &str,
+        kind: usize,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<i64>> {
+        let mut data = json!({"q":query,"offset":offset,"limit":limit,
             "matchingStrategy":"all","attributesToRetrieve":["id"],"locales":["cmn","eng"]});
         if kind != 0 {
             data["filter"] = json!(format!("kind = '{}'", KINDS[kind]));
@@ -144,15 +175,18 @@ impl Meili {
             .request(Method::POST, &format!("indexes/{}/search", self.index))
             .timeout(Duration::from_millis(850))
             .json(&data)
-            .send()?
+            .send()
+            .await?
             .error_for_status()?
-            .json()?;
+            .json()
+            .await?;
         Ok(response.hits.into_iter().map(|h| h.id).collect())
     }
 
     #[cfg(test)]
-    pub fn drop_test_index(&self) -> Result<()> {
+    pub async fn drop_test_index(&self) -> Result<()> {
         ensure!(self.index.starts_with("tg_test_"), "仅允许删除测试索引");
         self.task(self.request(Method::DELETE, &format!("indexes/{}", self.index)))
+            .await
     }
 }

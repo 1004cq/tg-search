@@ -7,6 +7,8 @@
   "rankingRules": [
     "words", "typo", "proximity", "attribute", "exactness", "updated:desc", "id:desc"
   ],
+  "dictionary": ["PostgreSQL", "Meilisearch"],
+  "typoTolerance": {"enabled": true, "minWordSizeForTypos": {"oneTypo": 5, "twoTypos": 9}},
   "synonyms": {
     "机器人": ["bot"],
     "bot": ["机器人"],

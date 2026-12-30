@@ -1,6 +1,7 @@
+use crate::catalog::Hit;
 use crate::metrics::Metrics;
 use anyhow::{Context, Result, ensure};
-use redis::{Commands, Connection, RedisResult};
+use redis::{AsyncCommands, RedisResult, aio::MultiplexedConnection as Connection};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -26,7 +27,7 @@ struct Link {
 
 pub struct Cache {
     client: Option<redis::Client>,
-    link: Mutex<Link>,
+    link: tokio::sync::Mutex<Link>,
     local: Mutex<Window>,
     limit: u32,
     ttl: u64,
@@ -37,7 +38,7 @@ impl Default for Cache {
     fn default() -> Self {
         Self {
             client: None,
-            link: Mutex::new(Link {
+            link: tokio::sync::Mutex::new(Link {
                 conn: None,
                 retry: Instant::now(),
             }),
@@ -79,51 +80,53 @@ impl Cache {
     }
 
     // Bound blocking time and avoid retrying a failed connection on every update.
-    fn run<T>(&self, op: impl FnOnce(&mut Connection) -> RedisResult<T>) -> Option<T> {
+    async fn run<T, F: Future<Output = RedisResult<T>>>(
+        &self,
+        op: impl FnOnce(Connection) -> F,
+    ) -> Option<T> {
         let client = self.client.as_ref()?;
-        let mut link = self.link.lock().ok()?;
-        if Instant::now() < link.retry {
-            return None;
-        }
-        let timeout = Duration::from_millis(200);
-        let result = (|| {
+        let result = tokio::time::timeout(Duration::from_millis(250), async {
+            let mut link = self.link.lock().await;
+            if Instant::now() < link.retry {
+                return Ok(None);
+            }
             if link.conn.is_none() {
-                let conn = client.get_connection_with_timeout(timeout)?;
-                conn.set_read_timeout(Some(timeout))?;
-                conn.set_write_timeout(Some(timeout))?;
-                link.conn = Some(conn);
+                link.conn = Some(client.get_multiplexed_async_connection().await?);
             }
-            op(link.conn.as_mut().unwrap())
-        })();
-        match result {
-            Ok(value) => Some(value),
-            Err(_) => {
-                link.conn = None;
-                link.retry = Instant::now() + Duration::from_secs(3);
-                self.metrics.redis_errors.fetch_add(1, Relaxed);
-                eprintln!("Redis 请求失败，暂时使用本地限流并跳过缓存");
-                None
-            }
+            let conn = link.conn.as_ref().unwrap().clone();
+            drop(link);
+            op(conn).await.map(Some)
+        })
+        .await;
+        if let Ok(Ok(data)) = result {
+            return data;
         }
+        let mut link = self.link.lock().await;
+        link.conn = None;
+        link.retry = Instant::now() + Duration::from_secs(3);
+        self.metrics.redis_errors.fetch_add(1, Relaxed);
+        None
     }
-
     pub fn enabled(&self) -> bool {
         self.client.is_some() && self.ttl > 0
     }
 
-    pub fn get(&self, key: &str) -> Option<Vec<i64>> {
-        let body = self.run(|c| c.get::<_, Option<String>>(key))?;
-        body.and_then(|s| serde_json::from_str::<Vec<i64>>(&s).ok())
-            .filter(|ids| ids.len() <= crate::catalog::PAGE + 1)
+    pub async fn get(&self, key: &str) -> Option<Vec<Hit>> {
+        let text = self
+            .run(|mut conn| async move { conn.get::<_, Option<String>>(key).await })
+            .await??;
+        let hits: Vec<Hit> = serde_json::from_str(&text).ok()?;
+        hits.iter().all(Hit::valid).then_some(hits)
     }
-
-    pub fn set(&self, key: &str, ids: &[i64]) {
-        if let Ok(value) = serde_json::to_string(ids) {
-            self.run(|c| c.set_ex::<_, _, ()>(key, value, self.ttl));
+    pub async fn set(&self, key: &str, hits: &[Hit]) {
+        if let Ok(body) = serde_json::to_string(hits)
+            && body.len() <= 256000
+        {
+            self.run(|mut conn| async move { conn.set_ex::<_, _, ()>(key, body, self.ttl).await })
+                .await;
         }
     }
-
-    pub fn allow(&self, user: i64) -> bool {
+    pub async fn allow(&self, user: i64) -> bool {
         let minute = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -141,15 +144,16 @@ impl Cache {
         };
         let allowed = local
             && self
-                .run(|c| {
+                .run(|mut c| async move {
                     let script = redis::Script::new(
                         "local n = redis.call('INCR',KEYS[1])
                  if n == 1 then redis.call('EXPIRE',KEYS[1],120) end
                  return n",
                     );
                     let key = format!("tg:limit:{minute}:{}", digest(&user.to_string()));
-                    script.key(key).invoke::<u64>(c)
+                    script.key(key).invoke_async::<u64>(&mut c).await
                 })
+                .await
                 .is_none_or(|n| n <= u64::from(self.limit));
         if !allowed {
             self.metrics.limited.fetch_add(1, Relaxed);

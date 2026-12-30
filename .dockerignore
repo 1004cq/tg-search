@@ -1,0 +1,6 @@
+*
+!Cargo.lock
+!Cargo.toml
+!search-settings.json
+!migrations
+!src

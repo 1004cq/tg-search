@@ -1,0 +1,17 @@
+groups:
+  - name: tg-search
+    rules:
+      - alert: BotUnavailable
+        expr: up{job="tg-search"} == 0
+        for: 2m
+      - alert: SearchErrorRate
+        expr: increase(tg_search_failures_total[5m]) / clamp_min(increase(tg_searches_total[5m]), 1) > 0.05
+        for: 2m
+      - alert: SearchSlow
+        expr: histogram_quantile(0.95,rate(tg_search_seconds_bucket[5m])) > 0.5
+        for: 5m
+      - alert: IndexSyncErrors
+        expr: increase(tg_sync_errors_total[5m]) > 2
+      - alert: DeadLetters
+        expr: tg_dead_letters > 0
+        for: 1m

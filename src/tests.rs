@@ -1,104 +1,131 @@
 use super::*;
 use catalog::Resource;
-use std::cell::RefCell;
+use std::sync::Mutex;
 
 #[derive(Default)]
-struct Mock(RefCell<Vec<(String, Value)>>);
+struct Mock(Mutex<Vec<(String, Value)>>);
+#[async_trait::async_trait]
 impl Api for Mock {
-    fn call(&self, method: &str, data: Value) -> Result<Value> {
-        self.0.borrow_mut().push((method.into(), data));
+    async fn call(&self, method: &str, data: Value) -> Result<Value> {
+        self.0.lock().unwrap().push((method.into(), data));
         Ok(Value::Null)
     }
 }
 impl Mock {
     fn last(&self, expected: &str) -> Value {
-        let calls = self.0.borrow();
+        let calls = self.0.lock().unwrap();
         let (method, data) = calls.last().unwrap();
         assert_eq!(method, expected);
         data.clone()
     }
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
-fn postgres_and_bot() -> Result<()> {
-    with_db("bot", exercise)
+async fn postgres_and_bot() -> Result<()> {
+    with_db("bot", exercise).await
 }
 
-pub(crate) fn with_db(label: &str, exercise: impl FnOnce(Catalog) -> Result<()>) -> Result<()> {
-    let mut config = env::var("TEST_DATABASE_URL")?.parse::<postgres::Config>()?;
-    let mut conn = config.connect(postgres::NoTls)?;
+pub(crate) async fn with_db<F: Future<Output = Result<()>> + Send + 'static>(
+    label: &str,
+    exercise: impl FnOnce(Catalog) -> F + Send + 'static,
+) -> Result<()> {
+    use sqlx::{Connection, Executor};
+    let config = env::var("TEST_DATABASE_URL")?.parse::<sqlx::postgres::PgConnectOptions>()?;
+    let mut conn = sqlx::PgConnection::connect_with(&config).await?;
     let schema = format!("tg_test_{label}_{}", std::process::id());
-    conn.batch_execute(&format!(
-        "CREATE EXTENSION IF NOT EXISTS pg_trgm; CREATE SCHEMA {schema}"
-    ))?;
-    config.options(&format!("-c search_path={schema},public"));
-    let result = exercise(Catalog::connect(config)?);
-    conn.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))?;
-    result
+    conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+        .await?;
+    conn.execute(format!("CREATE SCHEMA {schema}").as_str())
+        .await?;
+    let db =
+        Catalog::connect(config.options([("search_path", format!("{schema},public"))])).await?;
+    let pool = db.pool.clone();
+    let result = tokio::spawn(async move { exercise(db).await }).await;
+    pool.close().await;
+    conn.execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+        .await?;
+    result?
 }
 
-fn exercise(db: Catalog) -> Result<()> {
+async fn exercise(db: Catalog) -> Result<()> {
     let data = include_str!("../resources.example.json");
-    db.import(data)?;
-    db.import(data)?;
-    assert_eq!(db.count()?, 2);
-    assert_eq!(db.search("机器人 API", 2, 0)?.len(), 1);
-    assert!(db.search("Telegram", 1, 0)?.is_empty());
-    assert!(db.import(r#"[{"kind":"新闻","title":"test","url":"@testing"},{"kind":"无效","url":"@invalid","title":"test"}]"#).is_err());
-    assert_eq!(db.count()?, 2);
-    db.put(&Resource::parse("群组 @BotNews 新标题 !%_ | 测试"))?;
-    assert_eq!(db.search("!%_", 1, 0)?.len(), 1);
-    assert_eq!(db.search("_", 0, 0)?.len(), 1);
-    assert!(db.search("机器人", 0, 0)?.is_empty());
-    assert!(db.remove("https://t.me/BOTNEWS")?);
-    let mut bot = Bot::new(Mock::default(), db, "testbot".into(), vec![8], vec![-42]);
+    db.import(data).await?;
+    db.import(data).await?;
+    assert_eq!(db.count().await?, 2);
+    assert_eq!(db.search("机器人 API", 2, 0).await?.len(), 1);
+    assert!(db.search("Telegram", 1, 0).await?.is_empty());
+    assert!(db.import(r#"[{"kind":"新闻","title":"test","url":"@testing"},{"kind":"无效","url":"@invalid","title":"test"}]"#).await.is_err());
+    assert_eq!(db.count().await?, 2);
+    db.put(&Resource::parse("群组 @BotNews 新标题 !%_ | 测试"))
+        .await?;
+    assert_eq!(db.search("!%_", 1, 0).await?.len(), 1);
+    assert_eq!(db.search("_", 0, 0).await?.len(), 1);
+    assert!(db.search("开发", 0, 0).await?.is_empty());
+    assert!(db.remove("https://t.me/BOTNEWS").await?);
+    let bot = Bot::new(Mock::default(), db, "testbot".into(), vec![8], vec![-42]);
     let msg = |user, text: &str| json!({"update_id":9,"message":{"from":{"id":user},"chat":{"id":user,"type":"private"},"text":text}});
     let add = "/add 视频 @TestChannel Rust <&> | 中文教程";
-    bot.handle(&msg(7, add))?;
-    assert_eq!(bot.db.count()?, 1);
-    bot.handle(&msg(8, add))?;
-    bot.handle(&msg(7, "rust 教程"))?;
+    bot.handle(&msg(7, add)).await?;
+    assert_eq!(bot.db.count().await?, 1);
+    bot.handle(&msg(8, add)).await?;
+    bot.handle(&msg(7, "rust 教程")).await?;
     assert!(
         bot.api.last("sendMessage")["text"]
             .as_str()
             .unwrap()
             .contains("&lt;&amp;&gt;")
     );
-    let post = |id, n| json!({"channel_post":{"chat":{"id":id,"type":"channel","username":"TestChannel"},"message_id":n,"video":{},"caption":"Rust 教程"}});
-    bot.handle(&post(-43, 6))?;
-    assert_eq!(bot.db.count()?, 2);
+    let post = |id, n| json!({"channel_post":{"chat":{"id":id,"type":"channel","username":"TestChannel"},"message_id":n,"video":{},"caption":format!("Rust 教程 {n}")}});
+    bot.handle(&post(-43, 6)).await?;
+    assert_eq!(bot.db.count().await?, 2);
     for n in 1..=5 {
-        bot.handle(&post(-42, n))?;
+        bot.handle(&post(-42, n)).await?;
     }
     let mut edit = post(-42, 1)["channel_post"].clone();
     edit["caption"] = json!("新版 Rust 教程");
-    bot.handle(&json!({"edited_channel_post":edit}))?;
-    assert_eq!(bot.db.search("新版", 3, 0)?.len(), 1);
-    bot.handle(&msg(7, "Rust"))?;
+    bot.handle(&json!({"edited_channel_post":edit})).await?;
+    assert_eq!(bot.db.search("新版", 3, 0).await?.len(), 1);
+    bot.handle(&msg(7, "Rust")).await?;
     let keyboard = bot.api.last("sendMessage")["reply_markup"]["inline_keyboard"].clone();
-    let data = &keyboard[2][0]["callback_data"];
+    let data = &keyboard[3][0]["callback_data"];
     assert_eq!(data, "9:0:1");
     let callback = |user| json!({"callback_query":{"id":"x","from":{"id":user},"message":{"message_id":2,"chat":{"id":7}},"data":data}});
-    bot.handle(&callback(8))?;
+    bot.handle(&callback(8)).await?;
     assert!(bot.api.last("answerCallbackQuery")["text"].is_string());
-    bot.handle(&callback(7))?;
+    bot.handle(&callback(7)).await?;
     let page = bot.api.last("editMessageText");
     assert!(page["text"].as_str().unwrap().contains("第 2 页"));
     assert_eq!(
-        page["reply_markup"]["inline_keyboard"][2][0]["callback_data"],
+        page["reply_markup"]["inline_keyboard"][3][0]["callback_data"],
         "9:0:0"
     );
-    bot.handle(&json!({"inline_query":{"id":"q","from":{"id":7},"query":"rust","offset":"0"}}))?;
+    bot.handle(&json!({"inline_query":{"id":"q","from":{"id":7},"query":"rust","offset":"0"}}))
+        .await?;
     let response = bot.api.last("answerInlineQuery");
     assert_eq!(response["results"].as_array().unwrap().len(), 5);
-    assert_eq!(response["next_offset"], "1");
+    let offset = &response["next_offset"];
+    assert!(offset.as_str().unwrap().ends_with(":1"));
+    for (user, expected) in [(8, 0), (7, 1)] {
+        bot.handle(
+            &json!({"inline_query":{"id":"q2","from":{"id":user},"query":"rust","offset":offset}}),
+        )
+        .await?;
+        let answer = bot.api.last("answerInlineQuery");
+        let items = answer["results"].as_array().unwrap();
+        assert_eq!(items.len(), expected);
+        assert!(
+            items
+                .iter()
+                .all(|item| !response["results"].as_array().unwrap().contains(item))
+        );
+    }
     Ok(())
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL, MEILI_URL and MEILI_MASTER_KEY"]
-fn meili_sync_and_fallback() -> Result<()> {
+async fn meili_sync_and_fallback() -> Result<()> {
     dotenvy::dotenv().ok();
     let index = format!(
         "tg_test_{}_{}",
@@ -112,72 +139,78 @@ fn meili_sync_and_fallback() -> Result<()> {
         env::var("MEILI_MASTER_KEY")?,
         index.clone(),
     )?;
-    let result = with_db("meili", |mut db| {
+    let publisher = engine.clone();
+    let result = with_db("meili", move |mut db| async move {
         db.engine = Some(engine.clone());
         let item = Resource::parse("频道 @TestChannel 机器人开发教程");
-        db.put(&item)?;
-        db.put(&item)?;
-        assert_eq!(db.sync(false)?, 1);
-        db.put(&item)?;
-        assert_eq!(db.sync(false)?, 0);
-        assert!(db.import(r#"[{"kind":"音乐","title":"test","url":"@testing"},{"kind":"invalid","title":"bad","url":"@testing"}]"#).is_err());
-        assert_eq!(db.sync(false)?, 0);
-        assert_eq!(engine.search("开发", 2, 0)?.len(), 1);
-        assert_eq!(db.search("教学", 0, 0)?.len(), 1);
-        assert_eq!(db.search("bot", 0, 0)?.len(), 1);
-        assert!(db.search("教学", 3, 0)?.is_empty());
+        db.put(&item).await?;
+        db.put(&item).await?;
+        assert_eq!(db.sync(false).await?, 1);
+        db.put(&item).await?;
+        assert_eq!(db.sync(false).await?, 0);
+        assert!(db.import(r#"[{"kind":"音乐","title":"test","url":"@testing"},{"kind":"invalid","title":"bad","url":"@testing"}]"#).await.is_err());
+        assert_eq!(db.sync(false).await?, 0);
+        assert_eq!(engine.search("开发", 2, 0).await?.len(), 1);
+        assert_eq!(db.search("教学", 0, 0).await?.len(), 1);
+        assert_eq!(db.search("bot", 0, 0).await?.len(), 1);
+        assert!(db.search("教学", 3, 0).await?.is_empty());
+        db.put(&Resource::parse("群组 @OtherChannel 无关词")).await?;
+        assert_eq!(db.search("教学",0,0).await?.len(),1);
+        db.remove("@OtherChannel").await?;
+        db.sync(false).await?;
         let bad = meili::Meili::new("http://127.0.0.1:1", "fake".into(), index)?;
         db.engine = Some(bad);
-        assert_eq!(db.search("机器人", 0, 0)?.len(), 1);
-        db.put(&Resource::parse("视频 @TestChannel Rust 入门"))?;
-        assert!(db.sync(false).is_err());
+        assert_eq!(db.search("机器人", 0, 0).await?.len(), 1);
+        db.put(&Resource::parse("视频 @TestChannel Rust 入门")).await?;
+        assert!(db.sync(false).await.is_err());
         db.engine = Some(engine.clone());
-        assert_eq!(db.search("入门", 3, 0)?.len(), 1);
-        assert_eq!(db.sync(false)?, 1);
-        assert!(engine.search("机器人", 0, 0)?.is_empty());
-        assert_eq!(engine.search("Rust", 3, 0)?.len(), 1);
+        assert_eq!(db.search("入门", 3, 0).await?.len(), 1);
+        assert_eq!(db.sync(false).await?, 1);
+        assert!(engine.search("机器人", 0, 0).await?.is_empty());
+        assert_eq!(engine.search("Rust", 3, 0).await?.len(), 1);
         for n in 1..=6 {
             db.put(&Resource::parse(&format!(
                 "群组 @TestChannel/{n} Rust 项目"
-            )))?;
+            ))).await?;
         }
-        assert_eq!(db.sync(false)?, 6);
-        assert_eq!(engine.search("Rust", 1, 1)?.len(), 1);
-        assert_eq!(db.sync(true)?, 7);
-        engine.drop_test_index()?;
-        assert_eq!(db.sync(false)?, 7);
-        assert!(db.remove("@TestChannel")?);
-        assert_eq!(db.sync(false)?, 1);
-        assert!(engine.search("Rust", 3, 0)?.is_empty());
+        assert_eq!(db.sync(false).await?, 6);
+        assert_eq!(engine.search("Rust", 1, 1).await?.len(), 1);
+        assert_eq!(db.sync(true).await?, 7);
+        engine.drop_test_index().await?;
+        assert_eq!(db.sync(false).await?, 7);
+        assert!(db.remove("@TestChannel").await?);
+        assert_eq!(db.sync(false).await?, 1);
+        assert!(engine.search("Rust", 3, 0).await?.is_empty());
         Ok(())
-    });
-    if engine.exists()? {
-        engine.drop_test_index()?;
+    }).await;
+    let engine = publisher;
+    if engine.exists().await? {
+        engine.drop_test_index().await?;
     }
     result
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
-fn hot_and_limits() -> Result<()> {
-    with_db("hot", |mut db| {
+async fn hot_and_limits() -> Result<()> {
+    with_db("hot", move |mut db| async move {
         db.cache = std::sync::Arc::new(cache::Cache::new("", 5, 0)?);
-        db.put(&Resource::parse("频道 @RustNews Rust 教程 | 私有词"))?;
+        db.put(&Resource::parse("频道 @RustNews Rust 教程 | 私有词")).await?;
         let mut bot = Bot::new(Mock::default(), db, "testbot".into(), vec![8], vec![]);
         let msg = |user, text: &str| {
             json!({"update_id":user,"message":{
             "from":{"id":user},"chat":{"id":user,"type":"private"},"text":text}})
         };
         for user in [1, 1, 2] {
-            bot.handle(&msg(user, "Rust"))?;
+            bot.handle(&msg(user, "Rust")).await?;
         }
-        assert!(bot.db.hot()?.is_empty());
-        bot.handle(&msg(3, "RUST"))?;
+        assert!(bot.db.hot("").await?.is_empty());
+        bot.handle(&msg(3, "RUST")).await?;
         for user in 1..=3 {
-            bot.handle(&msg(user, "私有词"))?;
+            bot.handle(&msg(user, "私有词")).await?;
         }
-        assert_eq!(bot.db.hot()?, vec!["rust"]);
-        bot.handle(&msg(8, "/hot"))?;
+        assert_eq!(bot.db.hot("").await?, vec!["rust"]);
+        bot.handle(&msg(8, "/hot")).await?;
         let hot =
             bot.api.last("sendMessage")["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
                 .clone();
@@ -185,21 +218,21 @@ fn hot_and_limits() -> Result<()> {
         bot.handle(
             &json!({"update_id":123,"callback_query":{"id":"a","data":hot,
             "message":{"chat":{"id":8},"message_id":22},"from":{"id":8}}}),
-        )?;
+        ).await?;
         assert!(
             bot.api.last("sendMessage")["text"]
                 .as_str()
                 .unwrap()
-                .contains("Rust 教程")
+                .contains("Rust</b> 教程")
         );
-        bot.handle(&msg(8, "/metrics"))?;
+        bot.handle(&msg(8, "/metrics")).await?;
         assert!(
             bot.api.last("sendMessage")["text"]
                 .as_str()
                 .unwrap()
                 .contains("平均")
         );
-        bot.handle(&msg(2, "/metrics"))?;
+        bot.handle(&msg(2, "/metrics")).await?;
         assert!(
             !bot.api.last("sendMessage")["text"]
                 .as_str()
@@ -207,73 +240,80 @@ fn hot_and_limits() -> Result<()> {
                 .contains("平均")
         );
         bot.db.cache = std::sync::Arc::new(cache::Cache::new("", 1, 0)?);
-        bot.handle(&msg(5, "Rust"))?;
-        bot.handle(&json!({"callback_query":{"id":"q","from":{"id":5},"message":{"message_id":22,"chat":{"id":5}},"data":"5:2:0"}}))?;
+        bot.handle(&msg(5, "Rust")).await?;
+        bot.handle(&json!({"callback_query":{"id":"q","from":{"id":5},"message":{"message_id":22,"chat":{"id":5}},"data":"5:2:0"}})).await?;
         assert!(
             bot.api.last("answerCallbackQuery")["text"]
                 .as_str()
                 .unwrap()
                 .contains("频繁")
         );
-        bot.handle(&json!({"inline_query":{"from":{"id":5},"id":"i","query":"Rust"}}))?;
+        bot.handle(&json!({"inline_query":{"from":{"id":5},"id":"i","query":"Rust"}})).await?;
         assert_eq!(bot.api.last("answerInlineQuery")["results"], json!([]));
-        bot.handle(&msg(5, "/browse"))?;
+        bot.handle(&msg(5, "/browse")).await?;
         assert!(
             bot.api.last("sendMessage")["text"]
                 .as_str()
                 .unwrap()
                 .contains("频繁")
         );
-        bot.db.cleanup_votes()?;
+        bot.db.cleanup_votes().await?;
         Ok(())
-    })
+    }).await
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and REDIS_URL"]
-fn redis_cache_and_limits() -> Result<()> {
+async fn redis_cache_and_limits() -> Result<()> {
     use std::sync::{Arc, atomic::Ordering::Relaxed};
     dotenvy::dotenv().ok();
     let url = env::var("REDIS_URL")?;
-    with_db("redis", |mut db| {
+    with_db("redis", move |mut db| async move {
         db.cache = Arc::new(cache::Cache::new(&url, 2, 60)?);
         let first = db.cache.clone();
         let second = cache::Cache::new(&url, 2, 60)?;
         let user = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_micros() as i64;
-        assert!(first.allow(user));
-        assert!(second.allow(user));
-        assert!(!first.allow(user));
-        assert!(second.allow(user + 1));
-        db.put(&Resource::parse("频道 @DevNews Rust 教程"))?;
-        assert_eq!(db.search("Rust", 0, 0)?.len(), 1);
-        assert_eq!(db.search("Rust", 0, 0)?.len(), 1);
+        assert!(first.allow(user).await);
+        assert!(second.allow(user).await);
+        assert!(!first.allow(user).await);
+        assert!(second.allow(user + 1).await);
+        db.put(&Resource::parse("频道 @DevNews Rust 教程")).await?;
+        assert_eq!(db.search("Rust", 0, 0).await?.len(), 1);
+        assert_eq!(db.search("Rust", 0, 0).await?.len(), 1);
         assert_eq!(first.metrics.cache_hits.load(Relaxed), 1);
-        assert!(db.search("Rust", 1, 0)?.is_empty());
-        assert!(db.search("Rust", 0, 1)?.is_empty());
+        assert!(db.search("Rust", 1, 0).await?.is_empty());
+        assert!(db.search("Rust", 0, 1).await?.is_empty());
         assert_eq!(first.metrics.cache_misses.load(Relaxed), 3);
-        db.put(&Resource::parse("群组 @DevNews 其他内容"))?;
-        assert!(db.search("Rust", 0, 0)?.is_empty());
-        db.put(&Resource::parse("群组 @DevNews Rust 教程"))?;
-        assert_eq!(db.search("Rust", 0, 0)?.len(), 1);
-        db.remove("@DevNews")?;
-        assert!(db.search("Rust", 0, 0)?.is_empty());
+        assert_eq!(db.search("Rust", 2, 0).await?.len(), 1);
+        db.put(&Resource::parse("视频 @morevideos 其他内容"))
+            .await?;
+        assert_eq!(db.search("Rust", 2, 0).await?.len(), 1);
+        assert_eq!(first.metrics.cache_hits.load(Relaxed), 2);
+        db.put(&Resource::parse("群组 @DevNews 其他内容")).await?;
+        assert!(db.search("Rust", 2, 0).await?.is_empty());
+        assert!(db.search("Rust", 0, 0).await?.is_empty());
+        db.put(&Resource::parse("群组 @DevNews Rust 教程")).await?;
+        assert_eq!(db.search("Rust", 0, 0).await?.len(), 1);
+        db.remove("@DevNews").await?;
+        assert!(db.search("Rust", 0, 0).await?.is_empty());
         assert_eq!(first.metrics.redis_errors.load(Relaxed), 0);
         db.cache = Arc::new(cache::Cache::new("redis://127.0.0.1:1/", 1, 60)?);
-        assert!(db.cache.allow(4));
-        assert!(!db.cache.allow(4));
-        db.put(&Resource::parse("频道 @DevNews Rust 教程"))?;
-        assert_eq!(db.search("Rust", 0, 0)?.len(), 1);
+        assert!(db.cache.allow(4).await);
+        assert!(!db.cache.allow(4).await);
+        db.put(&Resource::parse("频道 @DevNews Rust 教程")).await?;
+        assert_eq!(db.search("Rust", 0, 0).await?.len(), 1);
         assert_eq!(db.cache.metrics.redis_errors.load(Relaxed), 1);
         Ok(())
     })
+    .await
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
-fn batched_import_and_han_pairs() -> Result<()> {
-    with_db("bulk", |db| {
+async fn batched_import_and_han_pairs() -> Result<()> {
+    with_db("bulk", move |db| async move {
         let mut rows: Vec<_> = (1..=515)
             .map(|n| {
                 json!({
@@ -283,25 +323,117 @@ fn batched_import_and_han_pairs() -> Result<()> {
             .collect();
         let failed = json!({"kind":"群组","title":"数据库\u{0}错误","url":"@InvalidText"});
         rows.push(failed);
-        assert!(db.import(&serde_json::to_string(&rows)?).is_err());
-        assert_eq!(db.count()?, 0, "the first 512 must also roll back");
+        assert!(db.import(&serde_json::to_string(&rows)?).await.is_err());
+        assert_eq!(db.count().await?, 0, "the first 512 must also roll back");
         rows.pop();
         rows.push(json!({"kind":"视频","title":"机器人开发教程","url":"https://t.me/archives/515","description":"Rust 入门"}));
         rows.push(json!({"kind":"群组","title":"教程","url":"@devgroup"}));
         rows.push(json!({"kind":"群组","title":"教程","url":"@DevGroup"}));
         let data = serde_json::to_string(&rows)?;
-        assert_eq!(db.import(&data)?, 518);
-        assert_eq!(db.count()?, 516);
-        assert_eq!(db.search("课程", 2, 102)?.len(), 4);
-        assert_eq!(db.search("教程", 0, 0)?[0].resource.title, "教程");
-        assert_eq!(db.search("器人 Rust", 3, 0)?.len(), 1);
-        assert_eq!(db.search("开发 入门", 3, 0)?.len(), 1);
-        assert!(db.search("开教", 0, 0)?.is_empty());
-        assert!(db.search("教程", 2, 0)?.is_empty());
-        db.put(&Resource::parse("视频 t.me/archives/515 更新"))?;
-        assert_eq!(db.search("教程", 0, 0)?.len(), 1);
-        db.remove("@devgroup")?;
-        assert!(db.search("教程", 0, 0)?.is_empty());
+        assert_eq!(db.import(&data).await?, 518);
+        assert_eq!(db.count().await?, 516);
+        assert_eq!(db.search("课程", 2, 102).await?.len(), 4);
+        assert_eq!(db.search("教程", 0, 0).await?[0].resource.title, "教程");
+        assert_eq!(db.search("器人 Rust", 3, 0).await?.len(), 1);
+        assert_eq!(db.search("开发 入门", 3, 0).await?.len(), 1);
+        assert!(db.search("开教", 0, 0).await?.is_empty());
+        assert!(db.search("教程", 2, 0).await?.is_empty());
+        db.put(&Resource::parse("视频 t.me/archives/515 更新")).await?;
+        assert_eq!(db.search("教程", 0, 0).await?.len(), 1);
+        db.remove("@devgroup").await?;
+        assert!(db.search("教程", 0, 0).await?.is_empty());
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn durability_and_snapshots() -> Result<()> {
+    with_db("queue",|db|async move{
+        let bot=Bot::new(Mock::default(),db.clone(),"testbot".into(),vec![88],vec![-42]);
+        for (event,name,n) in [("channel_post","OldChannel",1),("edited_channel_post","NewChannel",2)]{
+            let u=json!({"update_id":n,(event):{"chat":{"id":-42,"type":"channel","username":name},"message_id":12,"text":"索引样例"}});
+            assert_eq!(db.ingest(&[u.clone(),u]).await?,Some(n+1));
+            assert!(bot.process_one().await?);
+            assert!(!bot.process_one().await?);
+        }
+        let hits=db.search("索引样例",0,0).await?;
+        assert_eq!(hits.len(),1);
+        assert_eq!(hits[0].resource.url,"https://t.me/newchannel/12");
+        let bad=json!({"update_id":3,"channel_post":{"chat":{"type":"channel","id":-42}}});
+        db.ingest(&[bad]).await?;
+        for _ in 0..6{
+            sqlx::query("UPDATE inbox SET available=now() WHERE id=3").execute(&db.pool).await?;
+            assert!(bot.process_one().await?);
+        }
+        assert_eq!(db.replay(Some(3)).await?,1);
+        for n in 1..=6{db.put(&Resource::parse(&format!("群组 @Projects/{n} 分页实验 {n}"))).await?;}
+        let page=db.snapshot(200,0,0,4,4,"分页实验").await?.unwrap();
+        db.put(&Resource::parse("群组 @Projects/7 分页实验 7")).await?;
+        assert!(db.session(200,4,5).await?.is_none());
+        let next=db.snapshot(200,0,1,4,4,"分页实验").await?.unwrap();
+        assert_eq!(page[5].id,next[0].id);
+        assert_eq!(db.search("分頁實驗",0,0).await?.len(),6);
+        db.command(4,"/submit","视频 @devvideo 提交示例",false,false).await?;
+        assert!(db.search("提交示例",0,0).await?.is_empty());
+        db.command(88,"/approve","1",false,true).await?;
+        assert_eq!(db.search("提交示例",0,0).await?.len(),1);
+        db.command(4,"/report","@devvideo 无效",false,false).await?;
+        db.command(88,"/approve","2",true,true).await?;
+        assert!(db.search("提交示例",0,0).await?.is_empty());
+        db.command(4,"/history","on",false,false).await?;
+        db.record_vote("分页",4,&page).await?;
+        assert_eq!(db.command(4,"/history","",false,false).await?.unwrap(),"分页");
+        db.command(4,"/history","off",false,false).await?;
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM history").fetch_one(&db.pool).await?,0);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn public_channel_export() -> Result<()> {
+    with_db("export",|db|async move{
+        let chat=-1_000_000_000_042;
+        let data=json!({"type":"public_channel","id":42,"messages":[
+            {"type":"service","id":10},
+            {"type":"message","id":11,"photo":"omitted","text":["示例",{"text":"相片"}],"date_unixtime":"1700000000"},
+            {"type":"message","id":12,"media_type":"audio_file","title":"背景音乐","text":""}
+        ]});
+        let raw=data.to_string();
+        assert!(db.import_history(&raw,&[chat]).await.is_err());
+        db.source(chat,Some("verified"),"授权频道",None,500).await?;
+        assert!(db.import_history(&raw,&[]).await.is_err());
+        assert_eq!(db.import_history(&raw,&[chat]).await?,2);
+        assert_eq!(db.import_history(&raw,&[chat]).await?,0);
+        assert_eq!(db.search("示例相片",8,0).await?[0].resource.url,"https://t.me/verified/11");
+        assert_eq!(db.search("背景音乐",4,0).await?.len(),1);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn missing_links_need_review() -> Result<()> {
+    with_db("links", |db| async move {
+        db.put(&Resource::parse("群组 @directory 目录")).await?;
+        db.put(&Resource::parse("频道 @publicpost/2 公开帖子"))
+            .await?;
+        let bot = Bot::new(Mock::default(), db.clone(), "test".into(), vec![], vec![]);
+        for n in 1..=3 {
+            bot.check_links().await?;
+            assert_eq!(bot.api.last("getChat")["chat_id"], "@directory");
+            let count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM moderation WHERE state='pending'")
+                    .fetch_one(&db.pool)
+                    .await?;
+            assert_eq!(count, i64::from(n == 3));
+            sqlx::query("UPDATE link_checks SET checked=now()-interval '2 days'")
+                .execute(&db.pool)
+                .await?;
+        }
+        assert_eq!(db.count().await?, 2);
         Ok(())
     })
+    .await
 }

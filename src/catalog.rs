@@ -2,27 +2,43 @@ use crate::{
     cache::{Cache, digest},
     meili::Meili,
 };
-use anyhow::{Context, Result, bail, ensure};
-use postgres::{
-    NoTls,
-    types::{ToSql, Type},
+use anyhow::{Context, Result, ensure};
+use opencc_fmmseg::OpenCC;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::{
+    PgPool, Postgres, QueryBuilder, Row,
+    postgres::{PgConnectOptions, PgPoolOptions, PgRow},
 };
-use r2d2_postgres::PostgresConnectionManager;
-use serde::Deserialize;
-use serde_json::json;
 use std::{
     collections::HashSet,
-    sync::{Arc, atomic::Ordering::Relaxed},
-    thread,
+    env,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
-
-pub const KINDS: [&str; 8] = [
-    "全部", "群组", "频道", "视频", "音乐", "电影", "新闻", "其他",
+static CC: LazyLock<OpenCC> = LazyLock::new(OpenCC::new);
+pub fn simplify(text: &str) -> String {
+    if text.is_ascii() {
+        text.into()
+    } else {
+        CC.t2s(text, false)
+    }
+}
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+pub const KINDS: [&str; 10] = [
+    "全部", "群组", "频道", "视频", "音乐", "电影", "新闻", "其他", "图片", "文件",
 ];
 pub const PAGE: usize = 5;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resource {
     pub kind: String,
@@ -31,12 +47,13 @@ pub struct Resource {
     #[serde(default)]
     pub description: String,
 }
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Hit {
     pub id: i64,
     pub resource: Resource,
 }
 
-fn normalize_url(raw: &str) -> Result<String> {
+pub fn normalize_url(raw: &str) -> Result<String> {
     let raw = raw.trim().trim_end_matches('/');
     let path = raw
         .strip_prefix("https://t.me/")
@@ -81,37 +98,66 @@ impl Resource {
     }
 }
 
+impl Hit {
+    pub fn valid(&self) -> bool {
+        self.id > 0 && Catalog::checked_url(&self.resource).is_ok_and(|u| u == self.resource.url)
+    }
+}
 #[derive(Clone)]
 pub struct Catalog {
-    pool: r2d2::Pool<PostgresConnectionManager<NoTls>>,
+    pub pool: PgPool,
     pub engine: Option<Meili>,
     pub cache: Arc<Cache>,
+    circuit: Arc<AtomicU64>,
+    settings: Arc<tokio::sync::RwLock<Value>>,
 }
-
 impl Catalog {
-    pub fn open(url: &str) -> Result<Self> {
-        let config = url
-            .parse::<postgres::Config>()
-            .context("DATABASE_URL 无效")?;
-        Self::connect(config)
+    pub async fn open(url: &str) -> Result<Self> {
+        Self::connect(url.parse()?).await
     }
-
-    pub fn connect(config: postgres::Config) -> Result<Self> {
-        let manager = PostgresConnectionManager::new(config, NoTls);
-        let pool = r2d2::Pool::builder()
-            .max_size(2)
-            .min_idle(Some(1))
-            .connection_timeout(std::time::Duration::from_secs(8))
-            .build(manager)?;
-        pool.get()?.batch_execute(include_str!("../schema.sql"))?;
+    pub async fn connect(config: PgConnectOptions) -> Result<Self> {
+        let max = env::var("DB_POOL_SIZE")
+            .unwrap_or_else(|_| "12".into())
+            .parse::<u32>()?;
+        ensure!((3..=100).contains(&max), "DB_POOL_SIZE 需为 3–100");
+        let pool = PgPoolOptions::new()
+            .max_connections(max)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with(config)
+            .await?;
+        if env::var("AUTO_MIGRATE").as_deref() != Ok("false") {
+            sqlx::migrate!().run(&pool).await?;
+        }
+        let settings = Self::read_settings()?;
         Ok(Self {
             pool,
-            engine: None,
             cache: Arc::default(),
+            engine: None,
+            circuit: Arc::default(),
+            settings: Arc::new(tokio::sync::RwLock::new(settings)),
         })
     }
-
-    fn checked_url(r: &Resource) -> Result<String> {
+    fn read_settings() -> Result<Value> {
+        let raw = match env::var("SEARCH_SETTINGS") {
+            Ok(path) => std::fs::read_to_string(path)?,
+            Err(_) => include_str!("../search-settings.json").into(),
+        };
+        let v: Value = serde_json::from_str(&raw)?;
+        ensure!(v["synonyms"].is_object(), "缺少 synonyms");
+        Ok(v)
+    }
+    pub async fn reload(&self) -> Result<()> {
+        let v = Self::read_settings()?;
+        if let Some(engine) = &self.engine {
+            engine.configure(!engine.exists().await?, &v).await?;
+        }
+        *self.settings.write().await = v;
+        Ok(())
+    }
+    pub async fn settings(&self) -> Value {
+        self.settings.read().await.clone()
+    }
+    pub fn checked_url(r: &Resource) -> Result<String> {
         ensure!(KINDS[1..].contains(&r.kind.as_str()), "未知分类");
         ensure!(
             (1..=100).contains(&r.title.trim().chars().count())
@@ -130,346 +176,303 @@ impl Catalog {
         WHERE (resources.kind,resources.title,resources.description)
           IS DISTINCT FROM (excluded.kind,excluded.title,excluded.description)";
 
-    pub fn put(&self, r: &Resource) -> Result<()> {
+    pub async fn save(conn: &mut sqlx::PgConnection, r: &Resource) -> Result<()> {
         let url = Self::checked_url(r)?;
-        self.pool.get()?.execute(
-            Self::UPSERT,
-            &[
-                &std::slice::from_ref(&r.kind),
-                &std::slice::from_ref(&url),
-                &std::slice::from_ref(&r.title.trim()),
-                &std::slice::from_ref(&r.description),
-            ],
-        )?;
+        sqlx::query(Self::UPSERT)
+            .bind(vec![r.kind.as_str()])
+            .bind(vec![url])
+            .bind(vec![r.title.trim()])
+            .bind(vec![r.description.as_str()])
+            .execute(conn)
+            .await?;
         Ok(())
     }
-
-    pub fn import(&self, json: &str) -> Result<usize> {
+    #[cfg(test)]
+    pub async fn put(&self, r: &Resource) -> Result<()> {
+        Self::save(&mut *self.pool.acquire().await?, r).await
+    }
+    pub async fn import(&self, json: &str) -> Result<usize> {
         let mut items: Vec<Resource> = serde_json::from_str(json)?;
         for (i, item) in items.iter_mut().enumerate() {
             item.url = Self::checked_url(item).with_context(|| format!("第 {} 条", i + 1))?;
         }
-        let mut db = self.pool.get()?;
-        let mut tx = db.transaction()?;
-        let stmt = tx.prepare(Self::UPSERT)?;
-        // A single INSERT cannot update the same target twice. Split on
-        // repeated normalized URLs so edits keep their original order.
+        let mut tx = self.pool.begin().await?;
         let mut start = 0;
         while start < items.len() {
             let mut seen = HashSet::new();
-            let mut kinds = vec![];
-            let mut urls = vec![];
-            let mut titles = vec![];
-            let mut descriptions = vec![];
-            for r in items[start..].iter().take(512) {
-                if !seen.insert(&r.url) {
-                    break;
-                }
-                kinds.push(&r.kind);
-                urls.push(&r.url);
-                titles.push(r.title.trim());
-                descriptions.push(&r.description);
-            }
-            let end = start + urls.len();
-            tx.execute(&stmt, &[&kinds, &urls, &titles, &descriptions])
-                .with_context(|| format!("第 {}–{} 条", start + 1, end))?;
-            start = end;
+            let rows = &items[start..];
+            let len = rows
+                .iter()
+                .take(512)
+                .take_while(|r| seen.insert(&r.url))
+                .count();
+            let batch = &rows[..len];
+            sqlx::query(Self::UPSERT)
+                .bind(batch.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>())
+                .bind(batch.iter().map(|r| r.url.as_str()).collect::<Vec<_>>())
+                .bind(batch.iter().map(|r| r.title.trim()).collect::<Vec<_>>())
+                .bind(
+                    batch
+                        .iter()
+                        .map(|r| r.description.as_str())
+                        .collect::<Vec<_>>(),
+                )
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("第 {}–{} 条", start + 1, start + len))?;
+            start += len;
         }
-        tx.commit()?;
+        sqlx::query("INSERT INTO audit(action,target) VALUES('import',$1)")
+            .bind(items.len().to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(items.len())
     }
-
-    pub fn remove(&self, url: &str) -> Result<bool> {
-        Ok(self.pool.get()?.execute(
-            "DELETE FROM resources WHERE url=$1",
-            &[&normalize_url(url)?],
-        )? > 0)
+    #[cfg(test)]
+    pub async fn remove(&self, url: &str) -> Result<bool> {
+        Ok(sqlx::query("DELETE FROM resources WHERE url=$1")
+            .bind(normalize_url(url)?)
+            .execute(&self.pool)
+            .await?
+            .rows_affected()
+            > 0)
+    }
+    pub async fn count(&self) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT count(*) FROM resources WHERE active")
+                .fetch_one(&self.pool)
+                .await?,
+        )
     }
 
-    pub fn count(&self) -> Result<i64> {
-        Ok(self
-            .pool
-            .get()?
-            .query_one("SELECT count(*) FROM resources", &[])?
-            .get(0))
+    pub async fn search(&self, q: &str, kind: usize, page: usize) -> Result<Vec<Hit>> {
+        self.window(q, kind, page * PAGE, PAGE + 1).await
     }
-
-    pub fn search(&self, query: &str, kind: usize, page: usize) -> Result<Vec<Hit>> {
+    pub async fn window(
+        &self,
+        q: &str,
+        kind: usize,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Hit>> {
         let start = Instant::now();
-        let result = self.lookup(query, kind, page);
+        let result = self.lookup(q, kind, offset, limit).await;
         self.cache.metrics.observe(start.elapsed(), result.is_err());
         result
     }
 
-    fn by_ids(conn: &mut postgres::Client, ids: &[i64]) -> Result<Vec<Hit>> {
-        let rows = conn.query_typed(
-            "SELECT id,kind,url,title,description FROM resources
-             WHERE id=ANY($1) ORDER BY array_position($1,id)",
-            &[(&ids, Type::INT8_ARRAY)],
-        )?;
-        Ok(rows.into_iter().map(hit).collect())
-    }
-
-    fn lookup(&self, query: &str, kind: usize, page: usize) -> Result<Vec<Hit>> {
-        ensure!(kind < KINDS.len() && page <= 10000, "无效分类或页码");
-        let mut conn = self.pool.get()?;
-        let engine = self
-            .engine
-            .as_ref()
-            .filter(|_| query.chars().any(char::is_alphanumeric));
-        let mut key = None;
-        let mut use_engine = false;
-        if self.cache.enabled() || engine.is_some() {
-            let state = conn.query_typed_one(
-                "SELECT version::text, EXISTS(SELECT FROM search_outbox) FROM search_epoch",
-                &[],
-            )?;
-            let version: String = state.get(0);
-            use_engine = engine.is_some() && !state.get::<_, bool>(1);
-            if self.cache.enabled() {
-                let name = format!(
-                    "tg:results:{version}:{use_engine}:{kind}:{page}:{}",
-                    digest(query)
-                );
-                if let Some(ids) = self.cache.get(&name) {
-                    let hits = Self::by_ids(&mut conn, &ids)?;
-                    if hits.len() == ids.len() {
-                        self.cache.metrics.cache_hits.fetch_add(1, Relaxed);
-                        return Ok(hits);
-                    }
-                }
-                self.cache.metrics.cache_misses.fetch_add(1, Relaxed);
-                key = Some(name);
+    async fn lookup(&self, q: &str, kind: usize, offset: usize, limit: usize) -> Result<Vec<Hit>> {
+        ensure!(
+            kind < KINDS.len() && offset <= 50000 && limit <= 512,
+            "无效分类或页码"
+        );
+        let config = self.settings().await;
+        let query = simplify(q).to_lowercase();
+        let engine = self.engine.as_ref().filter(|_| {
+            query.chars().any(char::is_alphanumeric) && self.circuit.load(Relaxed) <= now()
+        });
+        let (version, pending, stale): (String, bool, bool) = if engine.is_none()
+            && !self.cache.enabled()
+        {
+            (String::new(), false, false)
+        } else {
+            sqlx::query_as("SELECT coalesce((SELECT version::text FROM category_epoch WHERE kind=$1), version::text),
+            $2 AND EXISTS(SELECT FROM search_outbox),
+            $2 AND EXISTS(SELECT FROM search_outbox WHERE queued<now()-interval '2 minutes' AND available IS NOT NULL)
+            FROM search_epoch").bind(KINDS[kind]).bind(engine.is_some()).fetch_one(&self.pool).await?
+        };
+        let use_index = engine.is_some() && !stale;
+        let cacheable = self.cache.enabled() && !pending;
+        let mut key = String::new();
+        if cacheable {
+            key = format!(
+                "tg:v2:{version}:{kind}:{offset}:{limit}:{use_index}:{}",
+                digest(&format!("{config}:{query}"))
+            );
+            if let Some(hits) = self.cache.get(&key).await {
+                self.cache.metrics.cache_hits.fetch_add(1, Relaxed);
+                return Ok(hits);
             }
+            self.cache.metrics.cache_misses.fetch_add(1, Relaxed);
         }
-        let hits = if let Some(engine) = engine.filter(|_| use_engine) {
-            match engine.search(query, kind, page) {
-                Ok(ids) => {
-                    let hits = Self::by_ids(&mut conn, &ids)?;
-                    if hits.len() != ids.len()
-                        || conn
-                            .query_typed_one("SELECT EXISTS(SELECT FROM search_outbox)", &[])?
-                            .get::<_, bool>(0)
-                    {
-                        return Self::postgres_search(&mut conn, query, kind, page);
-                    }
-                    hits
-                }
+        let mut indexed = None;
+        let count = (offset + limit + 20).min(50005);
+        if let Some(m) = engine.filter(|_| use_index) {
+            match m.candidates(&query, kind, 0, count).await {
+                Ok(ids) => indexed = Some(ids),
                 Err(e) => {
                     self.cache.metrics.meili_errors.fetch_add(1, Relaxed);
-                    eprintln!("Meilisearch 查询失败，回退 PostgreSQL：{e}");
-                    return Self::postgres_search(&mut conn, query, kind, page);
+                    self.circuit.store(now() + 10, Relaxed);
+                    eprintln!("搜索引擎暂不可用，10 秒后再试：{e}");
                 }
             }
-        } else {
-            Self::postgres_search(&mut conn, query, kind, page)?
-        };
-        if let Some(key) = key {
-            let ids: Vec<_> = hits.iter().map(|h| h.id).collect();
-            self.cache.set(&key, &ids);
+        }
+        let mut rows = Vec::new();
+        if indexed.is_none() || pending {
+            rows = self
+                .pg_rows(&query, kind, indexed.is_some(), count, &config)
+                .await?;
+        }
+        if let Some(extra) = &indexed {
+            rows.extend(self.load_rows(extra, kind, true).await?);
+        }
+        let hits: Vec<_> = Self::rank(rows, &query)
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect();
+        if cacheable && (!use_index || indexed.is_some()) {
+            self.cache.set(&key, &hits).await
         }
         Ok(hits)
     }
 
-    fn postgres_search(
-        conn: &mut postgres::Client,
-        query: &str,
+    const PROJECTION:&str="SELECT r.id,r.kind,r.url,r.title,r.description,r.fingerprint,r.quality,
+            (SELECT count(*) FROM opens WHERE resource_id=r.id AND opened>now()-interval '7 days') AS popularity,
+            extract(epoch FROM now()-r.updated)::float8 AS age,
+            coalesce((SELECT members FROM sources s WHERE s.chat_id=r.chat_id),0) AS members,
+            r.chat_id IS NOT NULL AS trusted FROM resources r ";
+    async fn pg_rows(
+        &self,
+        q: &str,
         kind: usize,
-        page: usize,
-    ) -> Result<Vec<Hit>> {
-        let limit = (PAGE + 1) as i64;
-        let offset = (page * PAGE) as i64;
-        let mut args: Vec<(&(dyn ToSql + Sync), Type)> =
-            vec![(&limit, Type::INT8), (&offset, Type::INT8)];
-        let mut sql =
-            String::from("SELECT id,kind,url,title,description FROM resources WHERE true");
+        pending: bool,
+        limit: usize,
+        settings: &Value,
+    ) -> Result<Vec<PgRow>> {
+        let mut sql = QueryBuilder::<Postgres>::new(Self::PROJECTION);
+        sql.push(" WHERE active");
+        if pending {
+            sql.push(" AND id IN (SELECT resource_id FROM search_outbox)");
+        }
         if kind != 0 {
-            args.push((&KINDS[kind], Type::TEXT));
-            sql.push_str(" AND kind=$3");
+            sql.push(" AND kind=").push_bind(KINDS[kind]);
         }
-        // Match literal substrings, including %, _ and the escape character itself.
-        let patterns: Vec<_> = query
-            .split_whitespace()
-            .map(|w| {
-                let is_pair =
-                    w.chars().count() == 2 && w.chars().all(|c| ('一'..='鿿').contains(&c));
-                if is_pair {
-                    (w.to_owned(), true)
-                } else {
-                    (
-                        format!(
-                            "%{}%",
-                            w.replace('!', "!!").replace('%', "!%").replace('_', "!_")
-                        ),
-                        false,
-                    )
-                }
-            })
-            .collect();
-        for (pattern, is_pair) in &patterns {
-            args.push((pattern, Type::TEXT));
-            let n = args.len();
-            if *is_pair {
-                sql.push_str(&format!(" AND tg_han_pairs(body) @> ARRAY[${n}]"));
-            } else {
-                sql.push_str(&format!(" AND body LIKE lower(${n}) ESCAPE '!'"));
+        for word in q.split_whitespace() {
+            let mut forms = vec![word.to_owned()];
+            if let Some(terms) = settings["synonyms"][word].as_array() {
+                forms.extend(
+                    terms
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_lowercase),
+                );
             }
+            let mut seen = HashSet::new();
+            sql.push(" AND (");
+            for val in forms.into_iter().flat_map(|x| [CC.s2t(&x, false), x]) {
+                if !seen.insert(val.clone()) {
+                    continue;
+                }
+                if seen.len() > 1 {
+                    sql.push(" OR ");
+                }
+                if val.chars().count() == 2 && val.chars().all(|c| ('一'..='鿿').contains(&c)) {
+                    sql.push("tg_han_pairs(body) @> ARRAY[")
+                        .push_bind(val)
+                        .push("]");
+                } else {
+                    let literal = val.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+                    sql.push("body LIKE ")
+                        .push_bind(format!("%{literal}%"))
+                        .push(" ESCAPE '!'");
+                }
+            }
+            sql.push(")");
         }
-        if !patterns.is_empty() {
-            args.push((&query, Type::TEXT));
-            let n = args.len();
-            sql.push_str(&format!(
-                " ORDER BY (lower(title)=lower(${n})) DESC, starts_with(lower(title),lower(${n})) DESC,"
-            ));
-        } else {
-            sql.push_str(" ORDER BY");
+        sql.push(" ORDER BY ");
+        if !q.is_empty() {
+            sql.push("(lower(title)=")
+                .push_bind(q)
+                .push(") DESC, starts_with(lower(title),")
+                .push_bind(q)
+                .push(") DESC,");
         }
-        sql.push_str(" updated DESC,id DESC LIMIT $1 OFFSET $2");
-        let rows = conn.query_typed(&sql, &args)?;
-        Ok(rows.into_iter().map(hit).collect())
+        sql.push("updated DESC,id DESC LIMIT ")
+            .push_bind(limit as i64);
+        Ok(sql.build().fetch_all(&self.pool).await?)
+    }
+    pub async fn by_ids(&self, ids: &[i64], kind: usize) -> Result<Vec<Hit>> {
+        Ok(self
+            .load_rows(ids, kind, false)
+            .await?
+            .iter()
+            .map(hit)
+            .collect())
+    }
+    async fn load_rows(&self, ids: &[i64], kind: usize, indexed: bool) -> Result<Vec<PgRow>> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let query=format!("{} JOIN unnest($1::bigint[]) WITH ORDINALITY AS wanted(wid,ord) ON r.id=wid
+            WHERE active AND ($2='' OR kind=$2)
+              AND (NOT $3 OR NOT EXISTS(SELECT FROM search_outbox WHERE resource_id=r.id)) ORDER BY ord",Self::PROJECTION);
+        Ok(sqlx::query(&query)
+            .bind(ids)
+            .bind(if kind == 0 { "" } else { KINDS[kind] })
+            .bind(indexed)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+    fn rank(rows: Vec<PgRow>, q: &str) -> Vec<Hit> {
+        let mut ids = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut scored = Vec::new();
+        for (i, row) in rows.into_iter().enumerate() {
+            let h = hit(&row);
+            if !ids.insert(h.id) {
+                continue;
+            }
+            if q.is_empty() {
+                scored.push((0., h));
+                continue;
+            }
+            let title = simplify(&h.resource.title).to_lowercase();
+            let relevance = if title == q {
+                1.0
+            } else if title.contains(q) {
+                0.9
+            } else {
+                0.75 / (1. + i as f64 / 20.)
+            };
+            let quality = f64::from(row.get::<i32, _>("quality")) / 100.;
+            let pop = (row.get::<i64, _>("popularity") as f64).ln_1p().min(5.) / 5.;
+            let freshness = 1. / (1. + row.get::<f64, _>("age").max(0.) / 2592000.);
+            let reach = (row.get::<i64, _>("members") as f64).ln_1p().min(14.) / 14.;
+            let trust = if row.get::<bool, _>("trusted") {
+                1.
+            } else {
+                0.
+            };
+            let score = 40. * relevance
+                + 20. * quality
+                + 15. * pop
+                + 10. * freshness
+                + 10. * reach
+                + 5. * trust;
+            if h.resource.description.chars().count() >= 20
+                && !seen.insert(row.get::<String, _>("fingerprint"))
+            {
+                continue;
+            }
+            scored.push((score, h));
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        scored.into_iter().map(|(_, h)| h).collect()
     }
 }
-
-fn hit(row: postgres::Row) -> Hit {
+fn hit(r: &PgRow) -> Hit {
     Hit {
-        id: row.get(0),
+        id: r.get("id"),
         resource: Resource {
-            kind: row.get(1),
-            url: row.get(2),
-            title: row.get(3),
-            description: row.get(4),
+            kind: r.get("kind"),
+            url: r.get("url"),
+            title: r.get("title"),
+            description: r.get("description"),
         },
     }
 }
-
-impl Catalog {
-    fn pending(&self) -> Result<bool> {
-        Ok(self
-            .pool
-            .get()?
-            .query_one("SELECT EXISTS(SELECT FROM search_outbox)", &[])?
-            .get(0))
-    }
-
-    fn prepare(&self, reindex: bool) -> Result<()> {
-        let engine = self.engine.as_ref().context("请先配置 MEILI_URL")?;
-        let missing = !engine.exists()?;
-        if missing || reindex {
-            self.pool.get()?.execute(
-                "INSERT INTO search_outbox(resource_id) SELECT id FROM resources
-                ON CONFLICT(resource_id) DO NOTHING",
-                &[],
-            )?;
-        }
-        engine.configure(missing)
-    }
-
-    fn batch(&self) -> Result<usize> {
-        let engine = self.engine.as_ref().context("请先配置 MEILI_URL")?;
-        let mut conn = self.pool.get()?;
-        let mut tx = conn.transaction()?;
-        // Serialize publishers, but never lock a resource or queue row during HTTP.
-        let locked: bool = tx
-            .query_one(
-                "SELECT pg_try_advisory_xact_lock('search_outbox'::regclass::oid::bigint)",
-                &[],
-            )?
-            .get(0);
-        if !locked {
-            bail!("另一同步任务正在运行")
-        }
-        let rows = tx.query(
-            "SELECT q.revision,q.resource_id,r.kind,r.url,r.title,r.description,
-                (extract(epoch FROM r.updated)*1000000)::bigint
-            FROM search_outbox q LEFT JOIN resources r ON q.resource_id=r.id
-            ORDER BY q.revision LIMIT 256",
-            &[],
-        )?;
-        let mut docs = vec![];
-        let mut deletes = vec![];
-        let mut revisions = vec![];
-        for row in rows {
-            revisions.push(row.get::<_, i64>(0));
-            let id = row.get::<_, i64>(1);
-            if let Some(kind) = row.get::<_, Option<String>>(2) {
-                let url = row.get::<_, String>(3);
-                docs.push(json!({"id":id,"kind":kind,
-                    "username":url.trim_start_matches("https://t.me/"),
-                    "title":row.get::<_,String>(4),"description":row.get::<_,String>(5),
-                    "updated":row.get::<_,i64>(6)}));
-            } else {
-                deletes.push(id);
-            }
-        }
-        // A POST to a removed index can silently create a partial replacement.
-        ensure!(engine.exists()?, "搜索索引已丢失，需要重新初始化");
-        engine.apply(&docs, &deletes)?;
-        if !revisions.is_empty() {
-            // Concurrent updates have different revisions and must be replayed.
-            tx.execute(
-                "DELETE FROM search_outbox WHERE revision=ANY($1)",
-                &[&revisions],
-            )?;
-        }
-        tx.commit()?;
-        Ok(revisions.len())
-    }
-
-    pub fn sync(&self, reindex: bool) -> Result<usize> {
-        self.prepare(reindex)?;
-        self.drain_queue()
-    }
-
-    fn drain_queue(&self) -> Result<usize> {
-        let mut total = 0;
-        while self.pending()? {
-            total += self.batch()?;
-        }
-        Ok(total)
-    }
-
-    pub fn start_worker(&self) {
-        if self.engine.is_none() {
-            return;
-        }
-        let db = self.clone();
-        thread::spawn(move || {
-            let mut prepared = false;
-            let mut checked = std::time::Instant::now();
-            let mut delay = 1;
-            loop {
-                if checked.elapsed() >= Duration::from_secs(60) {
-                    prepared = prepared
-                        && db
-                            .engine
-                            .as_ref()
-                            .is_some_and(|m| m.exists().unwrap_or(false));
-                    checked = std::time::Instant::now();
-                }
-                let result = if prepared {
-                    db.drain_queue()
-                } else {
-                    db.sync(false)
-                };
-                match result {
-                    Ok(_) => {
-                        prepared = true;
-                        delay = 1;
-                        thread::sleep(Duration::from_millis(750));
-                    }
-                    Err(e) => {
-                        db.cache.metrics.sync_errors.fetch_add(1, Relaxed);
-                        prepared = false;
-                        eprintln!("索引同步失败，{delay} 秒后重试：{e}");
-                        thread::sleep(Duration::from_secs(delay));
-                        delay = (delay * 2).min(60);
-                    }
-                }
-            }
-        });
-    }
-}
-
 #[test]
 fn public_links_only() {
     assert_eq!(normalize_url("@TeleGram").unwrap(), "https://t.me/telegram");
@@ -495,53 +498,5 @@ fn add_preserves_spaces() {
     assert_eq!(item.title, "Rust 教程");
     assert_eq!(item.description, "中文 介绍");
 }
-
-impl Catalog {
-    pub fn record_vote(&self, query: &str, user: i64, hits: &[Hit]) -> Result<()> {
-        let term = query
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
-        if term.len() > 60
-            || !(2..=24).contains(&term.chars().count())
-            || !term.chars().all(|c| c.is_alphabetic() || c == ' ')
-            || !hits
-                .iter()
-                .take(PAGE)
-                .any(|h| h.resource.title.to_lowercase().contains(&term))
-        {
-            return Ok(());
-        }
-        // A separate pseudonym for each term and UTC date. Never store the user ID.
-        let vote = "INSERT INTO search_votes(term,voter)
-            SELECT $1,encode(sha256(convert_to($1 || ':' || (now() AT TIME ZONE 'UTC')::date::text || ':' || $2,'UTF8')),'hex')
-            ON CONFLICT DO NOTHING";
-        self.pool
-            .get()?
-            .execute(vote, &[&term, &user.to_string()])?;
-        Ok(())
-    }
-
-    pub fn cleanup_votes(&self) -> Result<()> {
-        self.pool.get()?.execute(
-            "DELETE FROM search_votes WHERE day < (now() AT TIME ZONE 'UTC')::date",
-            &[],
-        )?;
-        Ok(())
-    }
-
-    pub fn hot(&self) -> Result<Vec<String>> {
-        let rows = self.pool.get()?.query(
-            "SELECT term FROM search_votes
-            WHERE day=(now() AT TIME ZONE 'UTC')::date
-            GROUP BY term HAVING count(*) >= 3
-            ORDER BY count(*) DESC,term LIMIT 10",
-            &[],
-        )?;
-        Ok(rows.into_iter().map(|r| r.get(0)).collect())
-    }
-}
-
 #[cfg(test)]
 mod perf;

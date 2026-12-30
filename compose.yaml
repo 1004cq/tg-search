@@ -48,6 +48,78 @@ services:
       interval: 3s
       timeout: 3s
       retries: 20
+  bot:
+    profiles: [app]
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      DATABASE_URL: ${BOT_DATABASE_URL:-postgresql://tg_search:${POSTGRES_PASSWORD}@db:5432/tg_search}
+      BOT_TOKEN: ${BOT_TOKEN:-}
+      ADMIN_IDS: ${ADMIN_IDS:-}
+      REVIEWER_IDS: ${REVIEWER_IDS:-}
+      CHANNEL_IDS: ${CHANNEL_IDS:-}
+      MEILI_URL: ${BOT_MEILI_URL:-}
+      MEILI_WRITE_KEY: ${MEILI_WRITE_KEY:-}
+      MEILI_SEARCH_KEY: ${MEILI_SEARCH_KEY:-}
+      REDIS_URL: ${BOT_REDIS_URL:-}
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-60}
+      SEARCHES_PER_MINUTE: ${SEARCHES_PER_MINUTE:-30}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-12}
+      BOT_WORKERS: ${BOT_WORKERS:-6}
+      SEARCH_SETTINGS: /etc/tg-settings.json
+      METRICS_ADDR: 127.0.0.1:9108
+      AUTO_MIGRATE: ${AUTO_MIGRATE:-true}
+    volumes:
+      - ./search-settings.json:/etc/tg-settings.json:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:9093:9093"
+      - "127.0.0.1:3030:3000"
+  backup:
+    profiles: [backup]
+    image: postgres:17-alpine
+    depends_on:
+      db: {condition: service_healthy}
+    restart: unless-stopped
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGHOST: db
+      PGUSER: tg_search
+      PGDATABASE: tg_search
+    volumes:
+      - ./backups:/backups
+      - ./ops/backup.sh:/backup.sh:ro
+    command: ["sh","-ec","while true; do sh /backup.sh; sleep 86400; done"]
+  prometheus:
+    profiles: [monitor]
+    image: prom/prometheus:v3.5.0
+    network_mode: service:bot
+    volumes:
+      - ./ops/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./ops/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheusdata:/prometheus
+  alertmanager:
+    profiles: [monitor]
+    image: prom/alertmanager:v0.28.1
+    network_mode: service:bot
+    volumes:
+      - ./ops/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+  grafana:
+    profiles: [monitor]
+    image: grafana/grafana:12.1.1
+    network_mode: service:bot
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./ops/datasource.yml:/etc/grafana/provisioning/datasources/tg.yml:ro
+      - ./ops/dashboards.yml:/etc/grafana/provisioning/dashboards/tg.yml:ro
+      - ./ops/dashboard.json:/etc/tg-dashboards/tg.json:ro
+      - grafanadata:/var/lib/grafana
 volumes:
   pgdata:
   meilidata:
+  grafanadata:
+  prometheusdata:

@@ -21,6 +21,8 @@ pub struct Metrics {
     pub limited: AtomicU64,
     pub meili_errors: AtomicU64,
     pub sync_errors: AtomicU64,
+    pub dead: AtomicU64,
+    pub backlog: AtomicU64,
 }
 const BOUNDS: [u64; 6] = [5, 10, 50, 100, 500, 1000];
 
@@ -71,6 +73,7 @@ impl Metrics {
             ));
         }
         let n = self.searches.load(Relaxed);
+        out.push_str(&format!("# TYPE tg_dead_letters gauge\ntg_dead_letters {}\n# TYPE tg_inbox_pending gauge\ntg_inbox_pending {}\n",self.dead.load(Relaxed),self.backlog.load(Relaxed)));
         out.push_str("# TYPE tg_search_seconds histogram\n");
         for (bound, bucket) in BOUNDS.iter().zip(&self.buckets) {
             out.push_str(&format!(
@@ -108,12 +111,15 @@ impl Metrics {
     }
 }
 
-#[test]
-fn prometheus_endpoint() -> Result<()> {
+#[tokio::test]
+async fn prometheus_endpoint() -> Result<()> {
     let metrics = Arc::new(Metrics::default());
     metrics.observe(Duration::from_millis(7), true);
     let addr = metrics.listen("127.0.0.1:0".parse()?)?;
-    let text = reqwest::blocking::get(format!("http://{addr}/metrics"))?.text()?;
+    let text = reqwest::get(format!("http://{addr}/metrics"))
+        .await?
+        .text()
+        .await?;
     assert!(text.contains("tg_search_failures_total 1\n"));
     assert!(text.contains("tg_search_seconds_bucket{le=\"0.01\"} 1\n"));
     assert!(metrics.listen("0.0.0.0:0".parse()?).is_err());
