@@ -14,7 +14,7 @@ cat deploy-tg-search.sh
 sudo bash deploy-tg-search.sh
 ```
 
-脚本在 `/opt/tg-search` 安装固定版本 [80427ed](https://github.com/1004cq/tg-search/commit/80427ed1b96a5954169b6c31bd7230cafeb6ac83)，按需安装 Docker，创建独立密码和 Meilisearch 读写密钥，运行迁移并启动 PostgreSQL、Meilisearch、Redis、机器人和每日备份。已有 Docker 时需安装 Buildx 和 Compose v2.24.4 或更高版本。脚本关闭宿主机端口映射，机器人使用长轮询。
+脚本在 `/opt/tg-search` 安装固定版本 [c43ed4d](https://github.com/1004cq/tg-search/commit/c43ed4d28e51e1b8f3867ba0e7410dffc564a3a5)，按需安装 Docker，创建独立密码和 Meilisearch 读写密钥，运行迁移并启动 PostgreSQL、Meilisearch、Redis、机器人和每日备份。已有 Docker 时需安装 Buildx 和 Compose v2.24.4 或更高版本。脚本关闭宿主机端口映射，机器人使用长轮询。
 
 按提示输入 Token，私聊机器人发送 `/id`，把自己的数字 ID 填回终端。首次启动资源库为空，可在私聊中发送 `/add 频道 @telegram Telegram 官方频道`，再搜索 `Telegram`。查看状态和日志可执行以下命令。
 
