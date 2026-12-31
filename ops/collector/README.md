@@ -27,6 +27,10 @@ systemctl list-timers tg-search-collector.timer
 
 只执行一次导入可用 `python3 ops/collector/collect.py --apply`。停止后续任务及正在运行的任务可用 `systemctl disable --now tg-search-collector.timer && systemctl stop tg-search-collector.service`。已导入资源将保留。修改配置后下轮生效。
 
+## 赌博过滤
+
+采集目录与项目根目录下的 `src/gambling.json` 需要配套更新。采集器检查频道名、简介、正文和链接，跳过疑似赌博推广，不从这些帖子继续发现频道。预览只读。应用模式还会通过 db 容器的 psql 将改成赌博推广的已收录旧帖设为不可见，仅处理仍与本采集器指纹匹配的记录。
+
 ## 收录范围
 
 | 配置 | 说明 |

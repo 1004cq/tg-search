@@ -158,6 +158,11 @@ impl Catalog {
         self.settings.read().await.clone()
     }
     pub fn checked_url(r: &Resource) -> Result<String> {
+        ensure!(!r.gambling(), "已过滤赌博相关内容");
+        Self::validate(r)
+    }
+
+    fn validate(r: &Resource) -> Result<String> {
         ensure!(KINDS[1..].contains(&r.kind.as_str()), "未知分类");
         ensure!(
             (1..=100).contains(&r.title.trim().chars().count())
@@ -194,8 +199,20 @@ impl Catalog {
     pub async fn import(&self, json: &str) -> Result<usize> {
         let mut items: Vec<Resource> = serde_json::from_str(json)?;
         for (i, item) in items.iter_mut().enumerate() {
-            item.url = Self::checked_url(item).with_context(|| format!("第 {} 条", i + 1))?;
+            item.url = Self::validate(item).with_context(|| format!("第 {} 条", i + 1))?;
         }
+        let filtered_channels: HashSet<String> = items
+            .iter()
+            .filter(|r| r.kind == "频道" && r.gambling())
+            .map(|r| r.url.clone())
+            .collect();
+        items.retain(|r| {
+            !r.gambling()
+                && !r
+                    .url
+                    .rsplit_once('/')
+                    .is_some_and(|(base, _)| filtered_channels.contains(base))
+        });
         let mut tx = self.pool.begin().await?;
         let mut start = 0;
         while start < items.len() {
@@ -399,6 +416,7 @@ impl Catalog {
             .await?
             .iter()
             .map(hit)
+            .filter(|h| !h.resource.gambling())
             .collect())
     }
     async fn load_rows(&self, ids: &[i64], kind: usize, indexed: bool) -> Result<Vec<PgRow>> {
@@ -421,7 +439,7 @@ impl Catalog {
         let mut scored = Vec::new();
         for (i, row) in rows.into_iter().enumerate() {
             let h = hit(&row);
-            if !ids.insert(h.id) {
+            if !ids.insert(h.id) || h.resource.gambling() {
                 continue;
             }
             if q.is_empty() {

@@ -2,6 +2,7 @@ mod bot;
 mod cache;
 mod catalog;
 mod community;
+mod gambling;
 mod history;
 mod inbox;
 mod indexer;

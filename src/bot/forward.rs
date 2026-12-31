@@ -90,6 +90,9 @@ fn candidates(m: &Value) -> Vec<(String, Option<i64>)> {
 
 impl<A: Api> Bot<A> {
     pub(super) async fn forward(&self, chat: i64, user: i64, message: &Value) -> Result<()> {
+        if super::gambling_message(message) {
+            return self.send(chat, "已过滤赌博相关内容，未收录。").await;
+        }
         let links = candidates(message);
         if links.is_empty() {
             return self.send(chat, "没有识别到公开频道。请保留来源转发频道原帖，或用 /submit 频道 @用户名 标题 投稿。").await;
@@ -127,6 +130,14 @@ impl<A: Api> Bot<A> {
                     .is_some_and(|s| s.eq_ignore_ascii_case(&name));
             if !valid {
                 replies.push(format!("未匹配公开频道 @{name}，已跳过"));
+                continue;
+            }
+            if crate::gambling::matches([
+                name.as_str(),
+                data["title"].as_str().unwrap_or_default(),
+                data["description"].as_str().unwrap_or_default(),
+            ]) {
+                replies.push("已过滤赌博相关频道，未收录。".into());
                 continue;
             }
             let resource = Resource {

@@ -44,8 +44,13 @@ impl Catalog {
                 if let Some(kind) = row.get::<Option<String>, _>("kind") {
                     let title = row.get::<String, _>("title");
                     let desc = row.get::<String, _>("description");
+                    let url = row.get::<String, _>("url");
+                    if crate::gambling::matches([title.as_str(), &desc, &url]) {
+                        deletes.push(id);
+                        continue;
+                    }
                     docs.push(json!({"id":id,"kind":kind,"title":simplify(&title),"description":simplify(&desc),
-                        "username":row.get::<String,_>("url").trim_start_matches("https://t.me/"),
+                        "username":url.trim_start_matches("https://t.me/"),
                         "updated":row.get::<i64,_>("ts")}));
                 } else {
                     deletes.push(id)

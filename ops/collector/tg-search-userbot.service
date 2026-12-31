@@ -1,0 +1,23 @@
+[Unit]
+Description=Archive joined Telegram channels and index public posts for tg-search
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+ConditionPathExists=/var/lib/tg-search-userbot/owner.json
+ConditionPathExists=/var/lib/tg-search-userbot/account.session
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tg-search
+ExecStart=/var/lib/tg-search-userbot/venv/bin/python -Bu ops/collector/userbot.py run
+Restart=on-failure
+RestartSec=60
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tg-search-userbot
+Environment=DOCKER_CONFIG=/var/lib/tg-search-userbot/docker
+
+[Install]
+WantedBy=multi-user.target

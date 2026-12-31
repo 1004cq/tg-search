@@ -555,3 +555,53 @@ async fn grouped_keyword_results() -> Result<()> {
         Ok(())
     }).await
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn gambling_filter() -> Result<()> {
+    with_db("gambling", |db| async move {
+        let batch = json!([
+            {"kind":"频道","url":"@blockedchan","title":"真人百 家 樂"},
+            {"kind":"图片","url":"@blockedchan/3","title":"看这里"},
+            {"kind":"视频","url":"@dailynews/5","title":"警方通报赌博案"},
+            {"kind":"视频","url":"@dailynews/6","title":"棋牌","description":"首充送彩金"}
+        ]);
+        assert_eq!(db.import(&batch.to_string()).await?, 1);
+        assert_eq!(db.search("警方", 0, 0).await?.len(), 1);
+        assert!(
+            db.command(1, "/add", "频道 @test1 博彩", true, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.command(1, "/submit", "频道 @test2 賭場", false, false)
+                .await
+                .is_err()
+        );
+        let bot = Bot::new(Mock::default(), db, "testbot".into(), vec![8], vec![-42]);
+        let mut m = json!({"chat":{"id":-42,"type":"channel","username":"dailynews"},
+            "message_id":9,"caption":"正常节目","video":{}});
+        bot.handle(&json!({"channel_post":m})).await?;
+        assert_eq!(bot.db.count().await?, 2);
+        m["caption_entities"] = json!([{"type":"text_link","url":"https://casino.example"}]);
+        bot.handle(&json!({"edited_channel_post":m})).await?;
+        assert_eq!(bot.db.count().await?, 1);
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO resources(kind,url,title,description)
+            VALUES ('频道','https://t.me/olditem','旧记录','網路賭博') RETURNING id",
+        )
+        .fetch_one(&bot.db.pool)
+        .await?;
+        assert!(bot.db.search("旧记录", 0, 0).await?.is_empty());
+        assert!(bot.db.suggest("旧记录").await?.is_empty());
+        assert!(bot.db.by_ids(&[id], 0).await?.is_empty());
+        assert!(
+            bot.db
+                .command(1, "/report", "@olditem 赌博", false, false)
+                .await
+                .is_ok()
+        );
+        Ok(())
+    })
+    .await
+}

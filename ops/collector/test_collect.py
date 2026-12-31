@@ -39,6 +39,23 @@ class TestCollector(unittest.TestCase):
         self.assertLessEqual(len(rows[1]["description"]), 1000)
         self.assertEqual(page.links, {"example", "other"})
 
+    def test_gambling_filters_before_link_discovery(self):
+        page = collect.Preview("alpha")
+        page.feed(fixture(text='@secret <a href="https://t.me/CasinoClub">点我</a>'))
+        self.assertEqual(len(page.resources()), 1)
+        self.assertEqual(page.links, set())
+        self.assertEqual(page.filtered, {"https://t.me/alpha/8"})
+        page = collect.Preview("alpha")
+        page.feed(fixture(text="@secret").replace("简介", "賭 場 @blocked"))
+        self.assertEqual(page.resources(), [])
+        self.assertEqual(page.links, set())
+
+    def test_gambling_and_public_interest(self):
+        for text in ("棋牌首充", "賭\u200b博", "ＢＥＴ_３６５", "百💰家樂", "反诈 赌场 立即下注"):
+            self.assertTrue(collect.gambling(text), text)
+        for text in ("警方通报网络赌博案", "电竞上分攻略", "棋牌大赛", "戒赌互助", "体育新闻"):
+            self.assertFalse(collect.gambling(text), text)
+
     def test_video_duration(self):
         html = fixture(text="天文讲座").replace('tgme_widget_message_photo_wrap',
                                                  'tgme_widget_message_video_player')

@@ -8,6 +8,12 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - name: Test collectors without Telegram credentials
+        run: |
+          python3 -m venv "$RUNNER_TEMP/userbot"
+          "$RUNNER_TEMP/userbot/bin/python" -m pip install -r ops/collector/requirements-userbot.txt
+          "$RUNNER_TEMP/userbot/bin/python" -m unittest discover -s ops/collector
+          bash -n ops/collector/userbot.sh
       - name: Set up isolated dependencies
         run: |
           rustup update stable --no-self-update

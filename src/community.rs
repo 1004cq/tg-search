@@ -70,6 +70,9 @@ impl Catalog {
         admin: bool,
         post: Option<&Resource>,
     ) -> Result<(ForwardResult, bool)> {
+        if r.gambling() || post.is_some_and(Resource::gambling) {
+            return Ok((ForwardResult::Skipped, false));
+        }
         let url = Self::checked_url(r)?;
         ensure!(
             r.kind == "频道"
@@ -188,7 +191,7 @@ impl Catalog {
     }
 
     pub async fn record_vote(&self, q: &str, user: i64, hits: &[Hit]) -> Result<()> {
-        if q.is_empty() {
+        if q.is_empty() || crate::gambling::matches([q]) {
             return Ok(());
         }
         sqlx::query("INSERT INTO history(user_id,term) SELECT user_id,$2 FROM history_optin WHERE user_id=$1
@@ -231,28 +234,37 @@ impl Catalog {
             "week" => "now()-interval '7 days'",
             _ => "date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'",
         };
-        Ok(sqlx::query_scalar(&format!(
+        Ok(sqlx::query_scalar::<_, String>(&format!(
             "SELECT term FROM search_votes WHERE voted_at>={cutoff}
             GROUP BY term HAVING max(day) IS NOT NULL AND count(*)>=3 AND EXISTS (
                 SELECT 1 FROM search_votes v WHERE v.term=search_votes.term AND v.voted_at>={cutoff}
                 GROUP BY day HAVING count(*)>=3)
-            ORDER BY count(*) DESC,term LIMIT 10"
+            ORDER BY count(*) DESC,term LIMIT 30"
         ))
         .fetch_all(&self.pool)
-        .await?)
+        .await?
+        .into_iter()
+        .filter(|term| !crate::gambling::matches([term.as_str()]))
+        .take(10)
+        .collect())
     }
     pub async fn suggest(&self, q: &str) -> Result<Vec<String>> {
         if q.trim().chars().count() < 2 {
             return self.hot("").await;
         }
-        Ok(sqlx::query_scalar(
-            "SELECT title FROM resources WHERE active AND
+        Ok(sqlx::query_as::<_, (String, String, String)>(
+            "SELECT title,description,url FROM resources WHERE active AND
             (lower(title) % lower($1) OR starts_with(lower(title),lower($1)))
-            ORDER BY similarity(lower(title),lower($1)) DESC,updated DESC LIMIT 5",
+            ORDER BY similarity(lower(title),lower($1)) DESC,updated DESC LIMIT 20",
         )
         .bind(q)
         .fetch_all(&self.pool)
-        .await?)
+        .await?
+        .into_iter()
+        .filter(|(t, d, u)| !crate::gambling::matches([t.as_str(), d, u]))
+        .take(5)
+        .map(|(title, _, _)| title)
+        .collect())
     }
 
     pub async fn command(

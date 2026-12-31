@@ -38,7 +38,39 @@ fn short(text: &str, n: usize) -> String {
     s
 }
 
+fn gambling_message(m: &Value) -> bool {
+    let mut fields = vec![
+        &m["text"],
+        &m["caption"],
+        &m["chat"]["title"],
+        &m["chat"]["username"],
+        &m["video"]["file_name"],
+        &m["document"]["file_name"],
+        &m["audio"]["title"],
+        &m["audio"]["file_name"],
+        &m["audio"]["performer"],
+    ];
+    for key in ["entities", "caption_entities"] {
+        for entity in m[key].as_array().into_iter().flatten() {
+            fields.push(&entity["url"]);
+        }
+    }
+    for row in m["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        for button in row.as_array().into_iter().flatten() {
+            fields.extend([&button["text"], &button["url"]]);
+        }
+    }
+    crate::gambling::matches(fields.into_iter().filter_map(Value::as_str))
+}
+
 pub(crate) fn channel_post(m: &Value) -> Option<Resource> {
+    if gambling_message(m) {
+        return None;
+    }
     let name = m["chat"]["username"].as_str()?;
     let post = m["message_id"].as_i64()?;
     let audio = &m["audio"];
@@ -71,12 +103,13 @@ pub(crate) fn channel_post(m: &Value) -> Option<Resource> {
             98,
         );
     }
-    Some(Resource {
+    let resource = Resource {
         kind: kind.into(),
         url: format!("https://t.me/{name}/{post}"),
         title,
         description: short(&format!("{channel} · {text}"), 950),
-    })
+    };
+    (!resource.gambling()).then_some(resource)
 }
 
 impl<A: Api> Bot<A> {

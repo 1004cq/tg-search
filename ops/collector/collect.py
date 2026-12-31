@@ -26,6 +26,21 @@ RESERVED = set("joinchat addstickers addemoji addlist share proxy socks login "
                "resolve web apps download addtheme privatepost".split())
 MAX_BYTES = 3 * 1024 * 1024
 ROOT = Path(__file__).resolve().parent
+RULES = json.loads((ROOT.parents[1] / "src/gambling.json").read_text(encoding="utf8"))
+FOLD = str.maketrans(RULES["traditional"], RULES["simplified"])
+FOLD.update({i: i - 0xfee0 for i in range(0xff01, 0xff5f)})
+NON_WORD = re.compile("[^a-z0-9㐀-鿿]+")
+
+
+def gambling(*fields):
+    # Same field boundaries, normalization and precedence as src/gambling.rs.
+    text = "|".join(NON_WORD.sub("", (value or "").translate(FOLD).lower()) for value in fields)
+
+    def has(key):
+        return any(word in text for word in RULES[key])
+
+    return ((has("direct") or (has("context") and has("promotion")))
+            and (not has("public_interest") or has("call_to_action")))
 
 
 def names(text):
@@ -59,6 +74,8 @@ class Preview(HTMLParser):
         self.duration = False
         self.posts = {}
         self.links = set()
+        self.filtered = set()
+        self.excluded = False
         self.before = None
 
     def handle_starttag(self, tag, attrs):
@@ -80,7 +97,7 @@ class Preview(HTMLParser):
                 m = re.fullmatch(self.name + r"/([1-9][0-9]{0,9})", a.get("data-post", "").lower())
                 if m and int(m[1]) <= 4294967295:
                     self.post = self.depth, int(m[1])
-                    self.posts[self.post[1]] = {"kind": "其他", "text": []}
+                    self.posts[self.post[1]] = {"kind": "其他", "text": [], "urls": []}
             if self.post and "tgme_widget_message_text" in classes:
                 self.field = self.depth
         if not self.post:
@@ -93,11 +110,10 @@ class Preview(HTMLParser):
                              ("photo_wrap", "图片")):
             if "tgme_widget_message_" + marker in classes and row["kind"] == "其他":
                 row["kind"] = kind
-        if self.field:
-            if tag == "br":
-                row["text"].append("\n")
-            if tag == "a":
-                self.links.update(names(a.get("href", "")))
+        if self.field and tag == "br":
+            row["text"].append("\n")
+        if tag == "a" and (self.field or "tgme_widget_message_inline_button" in classes):
+            row["urls"].append(a.get("href", ""))
 
     def handle_data(self, data):
         if self.duration and self.post and re.fullmatch(r"[0-9]{1,5}(?::[0-5][0-9]){1,2}", data.strip()):
@@ -119,11 +135,21 @@ class Preview(HTMLParser):
         if not self.title or not self.posts:
             return []
         base = "https://t.me/" + self.name
+        if gambling(self.name, self.title, self.about):
+            self.excluded = True
+            self.filtered.add(base)
+            self.filtered.update(f"{base}/{mid}" for mid in self.posts)
+            return []
         rows = [dict(url=base, kind="频道", title=self.title[:100], description=self.about[:1000])]
         self.links.update(names(self.title))
         self.links.update(names(self.about))
         for mid, post in self.posts.items():
             body = "".join(post["text"]).strip()
+            if gambling(self.name, self.title, body, *post["urls"]):
+                self.filtered.add(f"{base}/{mid}")
+                continue
+            for url in post["urls"]:
+                self.links.update(names(url))
             self.links.update(names(body))
             if not clean(body) and post["kind"] == "其他":
                 continue
@@ -188,7 +214,7 @@ def load_config(path):
     return config
 
 
-def crawl(cfg, state, get=fetch, sleep=time.sleep):
+def crawl(cfg, state, get=fetch, sleep=time.sleep, filtered=None):
     now = time.time()
     if now < state.get("retry_after", 0):
         print("限流冷却中，跳过本轮", file=sys.stderr)
@@ -200,7 +226,7 @@ def crawl(cfg, state, get=fetch, sleep=time.sleep):
     queue = []
 
     def add(name, parent, level):
-        if parent and name in cooldown:
+        if gambling(name) or (parent and name in cooldown):
             return
         if name in channels or name in cfg["exclude"] or len(channels) >= cfg["max_channels"]:
             return
@@ -235,6 +261,11 @@ def crawl(cfg, state, get=fetch, sleep=time.sleep):
                 page.feed(get(name, before))
                 page.close()
                 items = page.resources()
+                if filtered is not None:
+                    filtered.update(page.filtered)
+                if page.excluded:
+                    channels[name]["retry"] = time.time() + 86400
+                    break
                 if not items:
                     raise ValueError("未找到可验证的公开帖子")
             except (OSError, HTTPException, ValueError) as e:
@@ -340,8 +371,32 @@ tg-search import "$file"
     compose(project, ["bot", "sh", "-ec", command], json.dumps(rows, ensure_ascii=False))
 
 
-def apply(project, rows, state):
+def hide_edits(project, urls, known):
+    # Only hide our own unchanged previous version. Repeat the content comparison
+    # in the UPDATE so that a concurrent manual correction wins.
+    candidates = [url for url in urls if known.get(url)]
+    for start in range(0, len(candidates), 500):
+        entries = inspect_rows(project, candidates[start:start+500])
+        old = [e["current"] for e in entries if not e["protected"] and e["current"]
+               and digest(e["current"]) == known[e["url"]]]
+        if not old:
+            continue
+        payload = json.dumps(old).encode().hex()
+        query = f"""
+        UPDATE resources r SET active=false
+        FROM jsonb_to_recordset(convert_from(decode('{payload}','hex'),'UTF8')::jsonb)
+            AS v(url text, kind text, title text, description text)
+        WHERE r.url=v.url AND r.active AND NOT r.blocked AND r.chat_id IS NULL
+            AND (r.kind,r.title,r.description)=(v.kind,v.title,v.description)
+            AND NOT EXISTS(SELECT FROM sources WHERE username=split_part(r.url,'/',4));
+        """
+        compose(project, ["db", "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
+                          "-U", "tg_search", "-d", "tg_search"], query)
+
+
+def apply(project, rows, state, filtered=()):
     known = state.setdefault("hashes", {})
+    hide_edits(project, filtered, known)
     pending = []
     skipped = 0
     candidates = [url for url, row in rows.items() if known.get(url) != digest(row)]
@@ -390,7 +445,10 @@ def main():
             raise ValueError("找不到 compose.yaml，请指定 --project")
         if cfg["forwarded_seeds"]:
             add_forwarded(args.project, cfg)
-        rows, failures = crawl(cfg, state)
+        filtered = set()
+        rows, failures = crawl(cfg, state, filtered=filtered)
+        for url in filtered:
+            rows.pop(url, None)
         print(f"队列 {len(state.get('channels', {}))} 个频道，获取 {len(rows)} 条，"
               f"失败 {failures} 次", file=sys.stderr)
         if not args.apply:
@@ -401,7 +459,8 @@ def main():
                 save(path, {**previous, "retry_after": state["retry_after"]})
             if rows:
                 save(base / "latest.json", list(rows.values()))
-                apply(args.project, rows, state)
+            if rows or filtered:
+                apply(args.project, rows, state, filtered)
             save(path, state)
         return int(failures > 0 and not rows)
 
