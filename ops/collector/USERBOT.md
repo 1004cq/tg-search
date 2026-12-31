@@ -4,32 +4,40 @@
 
 ## 安装与登录
 
-1. 在 Telegram 用专用账号手动加入有权采集的频道。登录 [my.telegram.org](https://my.telegram.org)，在 API development tools 创建应用，准备 API ID 和 API Hash。
-2. 在服务器 SSH 终端执行以下命令。安装脚本会建立独立的 Python 环境。依次输入 API ID、API Hash、含国家码的手机号、验证码和可能的两步验证密码。请勿将任何凭据或会话文件发送给他人。
+新安装登录后自动启动服务。所有符合条件的已加入广播频道（含归档对话）及以后新加入的频道都会自动同步。公开频道会直接进入机器人搜索，私密频道仅归档至本机 SQLite。无需填写频道 ID 或设置 Bot API 的 `CHANNEL_IDS`。请使用专用账号，确认有权收录这些内容。
+
+在 [my.telegram.org](https://my.telegram.org) 的 API development tools 创建应用。确认标准部署的 db、bot 容器正在运行，在服务器 SSH 终端执行以下命令。
 
 ```bash
 cd /opt/tg-search
 sudo bash ops/collector/userbot.sh setup
 ```
 
-3. 核对屏幕上的频道清单。此时尚未导入帖子。默认将所有符合条件的已加入公开频道（包括归档对话）及以后新加入的公开频道加入搜索。请先确认有权发布相应内容。可用 `sudo nano /var/lib/tg-search-userbot/config.json` 修改范围，保留现有 API 凭据，然后用 `sudo bash ops/collector/userbot.sh list` 复核。
-
-| 配置 | 含义 |
-| --- | --- |
-| `only_ids` | 默认 `[]` 表示全部。填入列表输出的正整数，例如 `[12345678, 87654321]`，可只同步这两个频道。这里使用 MTProto 原始频道 ID |
-| `archive_private` | 默认 `false`。若有权归档私密频道，可改成布尔值 `true`。无公开用户名的频道只保存到本机 SQLite，绝不会通过该脚本导入公共搜索库 |
-| `delay` | 每批请求间隔秒数，默认 5，允许 3 到 60。历史与事件队列共用一个读取进程 |
-
-4. 启动常驻服务。公开内容会直接导入，搜索用户可以看到。也可以先用 `sudo bash ops/collector/userbot.sh once` 在前台补录一轮后退出，这同样会写入数据库。首次补录可能耗时数小时或更久。
+脚本会安装独立 Python 环境。依次输入 API ID、API Hash、含国家码的手机号、验证码和可能的两步验证密码。登录成功后脚本自动启用开机自启并启动采集，首次补录可能需要数小时或更久。请勿将凭据或会话文件发送给他人。
 
 ```bash
-sudo bash ops/collector/userbot.sh enable
 sudo journalctl -u tg-search-userbot.service -n 30 -f
 # Ctrl+C 退出日志，服务继续运行
 sudo docker compose exec bot tg-search stats
 ```
 
-服务运行期间独占会话。修改配置后执行 `sudo systemctl restart tg-search-userbot`。需要重新登录或查看频道列表时，先执行 `sudo systemctl stop tg-search-userbot`，再执行 `sudo bash ops/collector/userbot.sh login` 或 `list`，完成后重新启动服务。彻底停用可执行 `sudo systemctl disable --now tg-search-userbot`。停用和退出频道都不会删除已导入数据。
+## 旧版切换到全部频道
+
+旧安装升级代码或重新登录时保留原有范围及私密归档设置。若要清除旧版的频道限制并开启私密频道本地归档，在更新采集器文件后执行以下命令。已登录的账号会复用有效会话。脚本核对账号后才会更新范围并启动服务，保留现有采集进度。
+
+```bash
+cd /opt/tg-search
+# 已安装并运行旧版服务时先停止
+sudo systemctl stop tg-search-userbot.service
+sudo bash ops/collector/userbot.sh all
+```
+
+## 管理服务
+
+- 服务运行期间独占会话。如需重新登录，先执行 `sudo systemctl stop tg-search-userbot`，再执行 `sudo bash ops/collector/userbot.sh login`。登录后服务自动启动。
+- 停止服务后可用 `sudo bash ops/collector/userbot.sh list` 查看频道清单，或用 `sudo bash ops/collector/userbot.sh once` 在前台采集一轮。执行 `sudo bash ops/collector/userbot.sh enable` 恢复后台服务。
+- 可选设置保存在 `/var/lib/tg-search-userbot/config.json`。如需关闭私密频道归档，将 `archive_private` 设为 `false`。每批请求间隔 `delay` 默认为 5 秒，允许 3 到 60 秒。修改后执行 `sudo systemctl restart tg-search-userbot`。
+- 彻底停用可执行 `sudo systemctl disable --now tg-search-userbot`。停用和退出频道都不会删除已导入数据。
 
 ## 覆盖范围和恢复
 

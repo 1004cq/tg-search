@@ -32,7 +32,7 @@ def scope(channel, config):
     if (not isinstance(channel, types.Channel) or not channel.broadcast
             or channel.megagroup or channel.left or channel.noforwards
             or channel.restricted or channel.min or collect.gambling(channel.title, channel.username)
-            or (config["only_ids"] and channel.id not in config["only_ids"])):
+            or (config.get("only_ids") and channel.id not in config["only_ids"])):
         return None
     if not channel.username:
         return "" if config["archive_private"] else None
@@ -320,23 +320,32 @@ def configuration(path, login):
         if (not re.fullmatch("[0-9]{1,10}", api_id) or not 0 < int(api_id) < 2**31
                 or not re.fullmatch("[a-fA-F0-9]{32}", api_hash)):
             raise ValueError("API ID 或 Hash 格式错误")
-        collect.save(path, dict(api_id=int(api_id), api_hash=api_hash, only_ids=[],
-                                archive_private=False, delay=5))
+        collect.save(path, dict(api_id=int(api_id), api_hash=api_hash,
+                                archive_private=True, delay=5))
     if not path.is_file():
         raise ValueError("请先执行 login")
     cfg = json.loads(path.read_text(encoding="utf8"))
-    if (set(cfg) != {"api_id", "api_hash", "only_ids", "archive_private", "delay"}
+    if (not isinstance(cfg, dict)
+            or set(cfg) - {"only_ids"} != {"api_id", "api_hash", "archive_private", "delay"}
             or type(cfg["api_id"]) is not int or not 0 < cfg["api_id"] < 2**31
             or not re.fullmatch("[a-fA-F0-9]{32}", cfg["api_hash"])
-            or type(cfg["archive_private"]) is not bool or not isinstance(cfg["only_ids"], list)
-            or any(type(i) is not int or i <= 0 for i in cfg["only_ids"])
+            or type(cfg["archive_private"]) is not bool or not isinstance(cfg.get("only_ids", []), list)
+            or any(type(i) is not int or i <= 0 for i in cfg.get("only_ids", []))
             or type(cfg["delay"]) is not int or not 3 <= cfg["delay"] <= 60):
-        raise ValueError("请检查 API 凭据、only_ids、archive_private 和 delay 的格式")
+        raise ValueError("请检查 API 凭据和采集配置格式")
     return cfg
 
 
 async def execute(command, root):
-    cfg = configuration(root / "config.json", command == "login")
+    login = command in ("login", "all")
+    cfg = configuration(root / "config.json", login)
+    if login:
+        if command != "all" and cfg.get("only_ids"):
+            print("保留旧版指定的频道范围。要切换为全部频道，请执行 userbot.sh all。")
+        else:
+            print("将自动同步账号已加入和以后加入的全部符合条件的广播频道。")
+        print("公开频道进入搜索库，私密频道" +
+              ("只归档到本机。" if command == "all" or cfg["archive_private"] else "跳过。"))
     cooldown = root / "cooldown.json"
     if cooldown.exists():
         remaining = json.loads(cooldown.read_text()) - time.time()
@@ -346,7 +355,7 @@ async def execute(command, root):
     client = TelegramClient(str(root / "account"), cfg["api_id"], cfg["api_hash"],
                             flood_sleep_threshold=0, receive_updates=command == "run")
     try:
-        if command == "login":
+        if login:
             await client.start(phone=lambda: input("小号手机号（含国家码）: "),
                                code_callback=lambda: getpass.getpass("验证码: "))
         else:
@@ -357,9 +366,14 @@ async def execute(command, root):
         owner = root / "owner.json"
         if owner.exists() and json.loads(owner.read_text()) != me.id:
             raise ValueError("账号与本地状态不一致，请使用独立目录")
-        if command == "login":
+        if login:
             collect.save(owner, me.id)
-            print("登录成功。执行 list 核对频道后再启动采集。")
+            # Widen an existing installation only after an explicit request and owner check.
+            if command == "all":
+                cfg.pop("only_ids", None)
+                cfg["archive_private"] = True
+                collect.save(root / "config.json", cfg)
+            print("登录成功，已保存会话。")
             return
         if not owner.exists():
             raise ValueError("请先执行 login")
@@ -380,7 +394,7 @@ async def execute(command, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["login", "list", "once", "run"])
+    parser.add_argument("command", choices=["login", "all", "list", "once", "run"])
     parser.add_argument("--state", type=Path, default=STATE)
     args = parser.parse_args()
     os.umask(0o077)

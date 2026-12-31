@@ -95,9 +95,9 @@ python3 ops/collector/collect.py --apply
 
 ### 用 Telegram 小号同步历史和新帖
 
-可选的 [MTProto 采集器](ops/collector/USERBOT.md)可轮流补录已加入频道的可见历史，监听新帖和编辑，并在重启后继续。公开频道的内容通过现有导入命令进入搜索。私密频道默认关闭，按需开启时仅在本机归档。无需自动加群，不下载附件。
+可选的 [MTProto 采集器](ops/collector/USERBOT.md)可轮流补录已加入频道的可见历史，监听新帖和编辑，并在重启后继续。公开频道的内容通过现有导入命令进入搜索。新安装时私密频道仅在本机归档，不进入公开搜索。无需自动加群，不下载附件。
 
-标准部署在服务器 `/opt/tg-search` 目录执行 `sudo bash ops/collector/userbot.sh setup`，在终端登录小号、检查频道列表和发布权限，再执行 `sudo bash ops/collector/userbot.sh enable`。请保护好会话和本地归档。
+确认有权收录后，在服务器 `/opt/tg-search` 目录执行 `sudo bash ops/collector/userbot.sh setup`。在终端登录小号后，服务会自动启动并同步全部符合条件的频道，无需填写频道 ID。旧安装保留原有范围，可按[升级说明](ops/collector/USERBOT.md#旧版切换到全部频道)切换。请保护好会话和本地归档。
 
 ### 赌博内容过滤
 

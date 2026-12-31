@@ -8,29 +8,38 @@ cd /opt/tg-search
 state=/var/lib/tg-search-userbot
 unit=tg-search-userbot.service
 runner=("$state/venv/bin/python" -Bu ops/collector/userbot.py)
+
+install_runtime() {
+    install -d -m 700 "$state"
+    if ! dpkg-query -W -f='${Status}' python3-venv 2>/dev/null | grep -q 'install ok installed'; then
+        apt-get update
+        apt-get install -y python3-venv
+    fi
+    /usr/bin/python3 -m venv "$state/venv"
+    "$state/venv/bin/python" -m pip install --no-cache-dir -r ops/collector/requirements-userbot.txt
+}
+
 case "${1:-}" in
-    setup)
-        if systemctl is-active --quiet "$unit"; then
-            echo "请先执行 systemctl stop $unit"
-            exit 1
-        fi
-        install -d -m 700 "$state"
-        if ! dpkg-query -W -f='${Status}' python3-venv 2>/dev/null | grep -q 'install ok installed'; then
-            apt-get update
-            apt-get install -y python3-venv
-        fi
-        /usr/bin/python3 -m venv "$state/venv"
-        "$state/venv/bin/python" -m pip install --no-cache-dir -r ops/collector/requirements-userbot.txt
-        "${runner[@]}" login
-        "${runner[@]}" list
-        echo '确认上面频道均可收录后，执行 bash ops/collector/userbot.sh enable'
-        ;;
-    enable)
+    setup|login|all|enable)
         for service in db bot; do
             docker compose ps --services --status running | grep -qx "$service" || {
                 echo "请先启动 $service 容器"; exit 1;
             }
         done
+        if [[ $1 != enable ]]; then
+            if systemctl is-active --quiet "$unit"; then
+                echo "采集正在运行。如需重新登录或切换范围，请先执行 sudo systemctl stop $unit"
+                exit 1
+            fi
+            if [[ $1 == setup || ! -x ${runner[0]} ]]; then
+                install_runtime
+            fi
+            if [[ $1 == all ]]; then
+                "${runner[@]}" all
+            else
+                "${runner[@]}" login
+            fi
+        fi
         [[ -s $state/owner.json && -s $state/account.session ]] || {
             echo '请先执行 bash ops/collector/userbot.sh setup'; exit 1;
         }
@@ -40,11 +49,11 @@ case "${1:-}" in
         systemctl restart "$unit"
         systemctl status "$unit" --no-pager
         ;;
-    list|once|login)
+    list|once)
         "${runner[@]}" "$1"
         ;;
     *)
-        echo '用法 bash ops/collector/userbot.sh setup|login|list|once|enable'
+        echo '用法 bash ops/collector/userbot.sh setup|login|all|list|once|enable'
         exit 1
         ;;
 esac

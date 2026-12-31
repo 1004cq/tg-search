@@ -56,6 +56,58 @@ class TestUserbot(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(mock.stop)
         return mock.start()
 
+    async def test_fresh_login_and_new_memberships_without_ids(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(bot, "TelegramClient") as client:
+            root = Path(directory)
+            client.return_value = AsyncMock()
+            client.return_value.get_me.return_value = SimpleNamespace(id=1, bot=False)
+            with patch("builtins.input", return_value="123"), patch.object(
+                    bot.getpass, "getpass", return_value="a"*32):
+                await bot.execute("login", root)
+            cfg = bot.configuration(root / "config.json", False)
+            self.assertNotIn("only_ids", cfg)
+            self.assertEqual(bot.scope(channel(None, 99), cfg), "")
+            self.assertEqual(bot.scope(self.source, cfg), "alpha")
+            self.assertIsNone(bot.scope(channel("Protected", 12, noforwards=True), cfg))
+            self.assertIsNone(bot.scope(channel("CasinoClub", 11), cfg))
+            self.assertIsNone(bot.scope(channel("Chat", 17, megagroup=True), cfg))
+
+            class Dialogs:
+                sources = [channel(), channel(None, 99)]
+
+                async def __aiter__(self):
+                    for source in self.sources:
+                        yield SimpleNamespace(entity=source, dialog=SimpleNamespace(top_message=1))
+
+            dialogs = Dialogs()
+            worker = bot.Worker(SimpleNamespace(iter_dialogs=lambda: dialogs), self.db, cfg)
+            await worker.refresh()
+            self.assertEqual(set(worker.channels), {42, 99})
+            dialogs.sources = [channel(None, 99), channel("Bravo", 13)]
+            await worker.refresh()
+            self.assertEqual(set(worker.channels), {13, 99})
+            self.assertEqual(set(worker.queue), {(13, "history"), (99, "history")})
+
+    async def test_legacy_scope_only_changes_after_verified_all(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(bot, "TelegramClient") as client:
+            root = Path(directory)
+            path = root / "config.json"
+            original = dict(CONFIG, only_ids=[42], api_id=1, api_hash="b"*32)
+            collect.save(path, original)
+            client.return_value = AsyncMock()
+            client.return_value.get_me.return_value = SimpleNamespace(id=1, bot=False)
+            await bot.execute("login", root)
+            self.assertEqual(bot.configuration(path, False), original)
+            client.return_value.get_me.return_value = SimpleNamespace(id=2, bot=False)
+            with self.assertRaises(ValueError):
+                await bot.execute("all", root)
+            self.assertEqual(bot.configuration(path, False), original)
+            client.return_value.get_me.return_value = SimpleNamespace(id=1, bot=False)
+            await bot.execute("all", root)
+            expected = dict(original, archive_private=True)
+            del expected["only_ids"]
+            self.assertEqual(bot.configuration(path, False), expected)
+
     def test_selection(self):
         self.assertEqual(bot.scope(self.source, CONFIG), "alpha")
         self.assertIsNone(bot.scope(self.source, dict(CONFIG, only_ids=[7])))
