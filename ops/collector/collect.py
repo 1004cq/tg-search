@@ -56,6 +56,7 @@ class Preview(HTMLParser):
         self.title = self.about = ""
         self.depth = 0
         self.post = self.field = None
+        self.duration = False
         self.posts = {}
         self.links = set()
         self.before = None
@@ -85,6 +86,8 @@ class Preview(HTMLParser):
         if not self.post:
             return
         row = self.posts[self.post[1]]
+        if tag == "time" and "message_video_duration" in classes:
+            self.duration = True
         for marker, kind in (("video_player", "视频"), ("voice_player", "音乐"),
                              ("audio_player", "音乐"), ("document_wrap", "文件"),
                              ("photo_wrap", "图片")):
@@ -97,10 +100,14 @@ class Preview(HTMLParser):
                 self.links.update(names(a.get("href", "")))
 
     def handle_data(self, data):
+        if self.duration and self.post and re.fullmatch(r"[0-9]{1,5}(?::[0-5][0-9]){1,2}", data.strip()):
+            self.posts[self.post[1]]["duration"] = data.strip()
         if self.field and self.post:
             self.posts[self.post[1]]["text"].append(data)
 
     def handle_endtag(self, tag):
+        if tag == "time":
+            self.duration = False
         if tag == "div":
             if self.depth == self.field:
                 self.field = None
@@ -121,6 +128,8 @@ class Preview(HTMLParser):
             if not clean(body) and post["kind"] == "其他":
                 continue
             title = clean(body.split("\n", 1)[0]) or post["kind"]
+            if post["kind"] == "视频" and post.get("duration"):
+                title = f"[{post['duration']}] {title}"
             rows.append(dict(url=f"{base}/{mid}", kind=post["kind"], title=title[:90],
                              description=clean(f"{self.title} · {body}")[:950]))
         return rows

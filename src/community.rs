@@ -68,7 +68,8 @@ impl Catalog {
         user: i64,
         r: &Resource,
         admin: bool,
-    ) -> Result<ForwardResult> {
+        post: Option<&Resource>,
+    ) -> Result<(ForwardResult, bool)> {
         let url = Self::checked_url(r)?;
         ensure!(
             r.kind == "频道"
@@ -79,10 +80,9 @@ impl Catalog {
             "需要公开频道主页"
         );
         let mut tx = self.pool.begin().await?;
-        if !can_forward(&mut tx, &url).await? {
-            return Ok(ForwardResult::Skipped);
-        }
-        let status = if admin {
+        let status = if !can_forward(&mut tx, &url).await? {
+            ForwardResult::Skipped
+        } else if admin {
             if insert_forward(&mut tx, user, r).await? {
                 ForwardResult::Added
             } else {
@@ -90,18 +90,44 @@ impl Catalog {
             }
         } else {
             if !submission_available(&mut tx, user).await? {
-                return Ok(ForwardResult::Full);
+                return Ok((ForwardResult::Full, false));
             }
             let n=sqlx::query("INSERT INTO moderation(actor,action,url,detail) VALUES($1,'/forward',$2,$3) ON CONFLICT DO NOTHING")
-                .bind(user).bind(url).bind(json!(r)).execute(&mut *tx).await?.rows_affected();
+                .bind(user).bind(&url).bind(json!(r)).execute(&mut *tx).await?.rows_affected();
             if n > 0 {
                 ForwardResult::Pending
             } else {
                 ForwardResult::Skipped
             }
         };
+        let mut added_post = false;
+        if admin && let Some(post) = post {
+            let link = Self::checked_url(post)?;
+            ensure!(link.starts_with(&format!("{url}/")), "原帖与频道不匹配");
+            // Preserve editorial edits, previous removals and paused/hidden channels.
+            added_post = sqlx::query(
+                "INSERT INTO resources(kind,url,title,description)
+                SELECT $1,$2,$3,$4 WHERE EXISTS (
+                    SELECT FROM resources WHERE url=$5 AND kind='频道' AND active AND NOT blocked)
+                AND NOT EXISTS (SELECT FROM audit WHERE action='/del' AND target=$2)
+                AND NOT EXISTS (SELECT FROM sources WHERE username=split_part($5,'/',4) AND paused)
+                ON CONFLICT(url) DO NOTHING",
+            )
+            .bind(&post.kind)
+            .bind(&link)
+            .bind(&post.title)
+            .bind(&post.description)
+            .bind(&url)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                > 0;
+            if added_post {
+                audit(&mut tx, user, "/forward-post", &link).await?;
+            }
+        }
         tx.commit().await?;
-        Ok(status)
+        Ok((status, added_post))
     }
 
     pub async fn source(

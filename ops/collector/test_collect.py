@@ -39,6 +39,16 @@ class TestCollector(unittest.TestCase):
         self.assertLessEqual(len(rows[1]["description"]), 1000)
         self.assertEqual(page.links, {"example", "other"})
 
+    def test_video_duration(self):
+        html = fixture(text="天文讲座").replace('tgme_widget_message_photo_wrap',
+                                                 'tgme_widget_message_video_player')
+        html = html.replace('</a>', '</a><time class="message_video_duration">1:24</time>', 1)
+        page = collect.Preview("alpha")
+        page.feed(html)
+        video = page.resources()[1]
+        self.assertEqual(video["kind"], "视频")
+        self.assertEqual(video["title"], "[1:24] 天文讲座")
+
     def test_links_and_directory(self):
         self.assertFalse(list(collect.names("a@domain.com https://evil.t.me/fake1 "
                          "t.me/joinchat/abc https://t.me/+abc t.me/c/123 t.me/share/url")))

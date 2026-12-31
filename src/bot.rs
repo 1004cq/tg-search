@@ -1,10 +1,11 @@
 mod forward;
+mod results;
 
 use crate::catalog::{Catalog, KINDS, PAGE, Resource};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-const HELP: &str = "🔎 TG 搜索\n\n私聊直接发送关键词，例如「Rust 教程」。多个词用空格分开。\n群聊使用 /search 关键词\n\n/hot 今日热搜 · /hot hour · /hot week\n/suggest 搜索建议\n/history 搜索历史（默认关闭）\n私聊转发公开频道原帖可投稿频道，转发搜索结果可识别频道链接。\n/submit 分类 链接 标题 | 简介\n/report 链接 原因\n/browse 浏览最新收录\n/stats 查看资源数量\n/id 查看自己的用户 ID\n/help 查看帮助\n\n仅搜索已收录的公开资源。命中公开标题的词可能计入热搜，每日至少 3 人搜索才上榜。";
+const HELP: &str = "🔎 TG 搜索\n\n私聊直接发送关键词，例如「Rust 教程」。可查看频道、视频和相关内容，点击标题打开原帖。多个词用空格分开。\n群聊使用 /search 关键词\n\n/hot 今日热搜 · /hot hour · /hot week\n/suggest 搜索建议\n/history 搜索历史（默认关闭）\n私聊转发公开频道原帖可投稿频道，转发搜索结果可识别频道链接。\n/submit 分类 链接 标题 | 简介\n/report 链接 原因\n/browse 浏览最新收录\n/stats 查看资源数量\n/id 查看自己的用户 ID\n/help 查看帮助\n\n仅搜索已收录的公开资源。命中公开标题的词可能计入热搜，每日至少 3 人搜索才上榜。";
 const ADMIN: &str = "\n\n管理员私聊命令\n转发公开频道直接收录，每条消息最多 10 个。\n/metrics 运行指标\n/add 分类 链接 标题 | 简介\n/del 链接\n分类可选群组、频道、视频、音乐、电影、新闻、图片、文件、其他。\n/review 审核 · /score 评分 · /reload 重新加载\n/pause 频道ID · /resume 频道ID";
 const LIMITED: &str = "搜索太频繁，请在下一分钟再试。";
 const EXPIRED: &str = "搜索已过期或不属于你，请重新搜索。";
@@ -63,10 +64,17 @@ pub(crate) fn channel_post(m: &Value) -> Option<Resource> {
         return None;
     }
     let channel = m["chat"]["title"].as_str().unwrap_or(name);
+    let mut title = short(text.lines().find(|s| !s.trim().is_empty())?, 90);
+    if let Some(seconds) = m["video"]["duration"].as_u64().filter(|&n| n > 0) {
+        title = short(
+            &format!("[{}:{:02}] {title}", seconds / 60, seconds % 60),
+            98,
+        );
+    }
     Some(Resource {
         kind: kind.into(),
         url: format!("https://t.me/{name}/{post}"),
-        title: short(text.lines().find(|s| !s.trim().is_empty())?, 90),
+        title,
         description: short(&format!("{channel} · {text}"), 950),
     })
 }
@@ -318,7 +326,7 @@ impl<A: Api> Bot<A> {
         user: i64,
         q: &str,
     ) -> Result<()> {
-        let Some(hits) = self.db.snapshot(key, kind, page, chat, user, q).await? else {
+        let Some(mut hits) = self.db.snapshot(key, kind, page, chat, user, q).await? else {
             return self.send(chat, EXPIRED).await;
         };
         if msg.is_none()
@@ -337,7 +345,7 @@ impl<A: Api> Bot<A> {
             page + 1
         );
         if hits.is_empty() {
-            text.push_str("\n\n没有匹配的资源。");
+            text.push_str("\n\n已收录的资源中暂无匹配结果。");
             if !q.is_empty() {
                 let words = self.db.suggest(q).await?;
                 if !words.is_empty() {
@@ -348,19 +356,8 @@ impl<A: Api> Bot<A> {
                 }
             }
         }
-        for (i, h) in hits.iter().take(PAGE).enumerate() {
-            let r = &h.resource;
-            text.push_str(&format!(
-                "\n\n{}. <a href=\"{}\">{}</a>  ·  {}",
-                page * PAGE + i + 1,
-                r.url,
-                highlight(&short(&r.title, 64), q),
-                r.kind
-            ));
-            if !r.description.is_empty() {
-                text.push_str(&format!("\n{}", highlight(&short(&r.description, 90), q)))
-            }
-        }
+        let visible = hits.len().min(PAGE);
+        results::render(&mut text, &mut hits[..visible], q, kind, page);
         let mut rows: Vec<Vec<Value>> = vec![];
         for (i, k) in KINDS.iter().enumerate() {
             if i % 4 == 0 {

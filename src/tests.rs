@@ -472,28 +472,86 @@ async fn forward_public_channels() -> Result<()> {
         bot.handle(&msg(8,"Example")).await?;
         assert!(bot.api.0.last("sendMessage")["text"].as_str().unwrap().contains("已收录"));
         bot.handle(&msg(8,"EXAMPLE")).await?;
-        assert_eq!(db.count().await?,1);
+        assert_eq!(db.count().await?,2);
         assert_eq!(db.search("已核验简介",2,0).await?[0].resource.url,"https://t.me/example");
         bot.handle(&json!({"update_id":10,"message":{"from":{"id":8},"chat":{"id":8,"type":"private"},
             "forward_origin":{"type":"user"},"text":"/del @example",
             "entities":[{"type":"text_link","url":"https://t.me/OtherChan/123"},
                         {"type":"text_link","url":"https://t.me/OtherChan/456"}]}})).await?;
-        assert_eq!(db.count().await?,2);
+        assert_eq!(db.count().await?,3);
         bot.handle(&msg(9,"ThirdChan")).await?;
         bot.handle(&msg(9,"ThirdChan")).await?;
-        assert_eq!(db.count().await?,2);
+        assert_eq!(db.count().await?,3);
         assert!(db.command(9,"/approve","1",false,true).await.is_err());
         db.command(8,"/approve","1",true,true).await?;
-        assert_eq!(db.count().await?,3);
+        assert_eq!(db.count().await?,4);
         db.command(8,"/del","@ThirdChan",true,true).await?;
         bot.handle(&msg(8,"ThirdChan")).await?;
-        assert_eq!(db.count().await?,2);
+        assert_eq!(db.count().await?,3);
+        // Telegram message ID is the channel's post ID, never the private chat ID.
+        let mut video=msg(8,"Example");
+        video["message"].as_object_mut().unwrap().remove("photo");
+        video["message"]["forward_origin"]["message_id"]=json!(450);
+        video["message"]["message_id"]=json!(999);
+        video["message"]["video"]=json!({"duration":93});
+        video["message"]["caption"]=json!("星空入门 & <教程>");
+        bot.handle(&video).await?;
+        bot.handle(&video).await?;
+        let videos=db.search("星空",3,0).await?;
+        assert_eq!(videos.len(),1);
+        assert_eq!(videos[0].resource.url,"https://t.me/example/450");
+        assert!(videos[0].resource.title.starts_with("[1:33]"));
+        db.command(8,"/del","https://t.me/example/450",true,true).await?;
+        bot.handle(&video).await?;
+        assert!(db.search("星空",3,0).await?.is_empty());
         for n in 0..10 {
             bot.handle(&msg(9,&format!("sample{n}"))).await?;
         }
         assert!(bot.api.0.last("sendMessage")["text"].as_str().unwrap().contains("10 条"));
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM moderation").fetch_one(&db.pool).await?,10);
         assert!(db.command(9,"/submit","频道 @onemore 多余",false,false).await.is_err());
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn grouped_keyword_results() -> Result<()> {
+    with_db("grouped", |db| async move {
+        db.put(&Resource::parse("频道 @SpaceLab 宇宙学堂")).await?;
+        db.put(&Resource::parse("视频 t.me/SpaceLab/25 月球摄影 | 相机参数")).await?;
+        for n in 1..=7 {
+            db.put(&Resource::parse(&format!("新闻 t.me/SpaceLab/{n} 月球 | 第{n}期"))).await?;
+        }
+        let bot=Bot::new(Mock::default(),db.clone(),"searchbot".into(),vec![],vec![]);
+        let query = |id| json!({"update_id":id,"message":{"from":{"id":11},"chat":{"id":11,"type":"private"},"text":"月球"}});
+        bot.handle(&query(987)).await?;
+        let answer=bot.api.last("sendMessage");
+        let text=answer["text"].as_str().unwrap();
+        for segment in ["📢 相关频道","宇宙学堂","🎬 相关视频","https://t.me/spacelab/25","📄 相关内容","@spacelab"] {
+            assert!(text.contains(segment),"{text}");
+        }
+        let keyboard=answer["reply_markup"]["inline_keyboard"].as_array().unwrap();
+        let channel_id:i64=sqlx::query_scalar("SELECT id FROM resources WHERE kind='频道'").fetch_one(&db.pool).await?;
+        assert_eq!(keyboard.last().unwrap()[0]["callback_data"],format!("open:{channel_id}"));
+        let page1=db.snapshot(987,0,0,11,11,"月球").await?.unwrap();
+        let page2=db.snapshot(987,0,1,11,11,"月球").await?.unwrap();
+        assert_eq!(page2.len(),4);
+        assert!(page1[..5].iter().all(|h|page2.iter().all(|v|v.id!=h.id)));
+        let channels=db.snapshot(987,2,0,11,11,"月球").await?.unwrap();
+        assert_eq!(channels.len(),1);
+        assert_eq!(channels[0].id,channel_id);
+        let videos=db.snapshot(987,3,0,11,11,"月球").await?.unwrap();
+        assert_eq!(videos.len(),1);
+        assert_eq!(videos[0].resource.url,"https://t.me/spacelab/25");
+        let named=db.snapshot(990,0,0,11,11,"宇宙学堂").await?.unwrap();
+        assert!(named.iter().any(|hit|hit.resource.kind=="视频"));
+        let named_videos=db.snapshot(990,3,0,11,11,"宇宙学堂").await?.unwrap();
+        assert_eq!(named_videos.len(),1);
+        assert_eq!(named_videos[0].resource.url,"https://t.me/spacelab/25");
+        sqlx::query("UPDATE resources SET active=false,blocked=true WHERE id=$1").bind(channel_id).execute(&db.pool).await?;
+        bot.handle(&query(988)).await?;
+        assert!(!bot.api.last("sendMessage")["text"].as_str().unwrap().contains("宇宙学堂"));
         Ok(())
     }).await
 }

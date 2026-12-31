@@ -1,4 +1,4 @@
-use super::{Api, Bot, LIMITED, Resource, short};
+use super::{Api, Bot, LIMITED, Resource, channel_post, short};
 use crate::{catalog::normalize_url, community::ForwardResult};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -141,13 +141,31 @@ impl<A: Api> Bot<A> {
                 ),
                 description: short(data["description"].as_str().unwrap_or_default(), 950),
             };
-            let status = match self
+            let admin = self.admins.contains(&user);
+            // Only Telegram's channel origin supplies a trustworthy public post ID.
+            let post = if admin && id.is_some() && message["has_protected_content"] != true {
+                let mid = message["forward_origin"]["message_id"]
+                    .as_i64()
+                    .or_else(|| message["forward_from_message_id"].as_i64());
+                mid.filter(|n| (1..=i64::from(i32::MAX)).contains(n))
+                    .and_then(|mid| {
+                        let mut original = message.clone();
+                        original["chat"] = data;
+                        original["message_id"] = json!(mid);
+                        channel_post(&original)
+                    })
+            } else {
+                None
+            };
+            let (result, added_post) = self
                 .db
-                .forward_channel(user, &resource, self.admins.contains(&user))
-                .await?
-            {
+                .forward_channel(user, &resource, admin, post.as_ref())
+                .await?;
+            let status = match result {
+                ForwardResult::Added if added_post => "✅ 已收录频道和原帖",
                 ForwardResult::Added => "✅ 已收录",
                 ForwardResult::Pending => "📨 已提交审核",
+                ForwardResult::Skipped if added_post => "✅ 已收录新原帖",
                 ForwardResult::Skipped => "已收录、待审或受限，跳过",
                 ForwardResult::Full => {
                     replies.push("24 小时内最多投稿或举报 10 条，剩余频道未提交。".into());
