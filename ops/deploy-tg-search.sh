@@ -5,7 +5,7 @@ set +x
 umask 077
 repo=https://github.com/1004cq/tg-search.git
 # Keep the app, Dockerfile and Compose definitions at the same tested revision.
-revision=633fbf4336deea8e97392cfa19b3cb44d3c08bdd
+revision=80427ed1b96a5954169b6c31bd7230cafeb6ac83
 dest=/opt/tg-search
 fail() { echo "$*" >&2; exit 1; }
 install_tools() {

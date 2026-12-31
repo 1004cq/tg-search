@@ -14,7 +14,7 @@ cat deploy-tg-search.sh
 sudo bash deploy-tg-search.sh
 ```
 
-脚本在 `/opt/tg-search` 安装固定版本 [633fbf4](https://github.com/1004cq/tg-search/commit/633fbf4336deea8e97392cfa19b3cb44d3c08bdd)，按需安装 Docker，创建独立密码和 Meilisearch 读写密钥，运行迁移并启动 PostgreSQL、Meilisearch、Redis、机器人和每日备份。已有 Docker 时需安装 Buildx 和 Compose v2.24.4 或更高版本。脚本关闭宿主机端口映射，机器人使用长轮询。
+脚本在 `/opt/tg-search` 安装固定版本 [80427ed](https://github.com/1004cq/tg-search/commit/80427ed1b96a5954169b6c31bd7230cafeb6ac83)，按需安装 Docker，创建独立密码和 Meilisearch 读写密钥，运行迁移并启动 PostgreSQL、Meilisearch、Redis、机器人和每日备份。已有 Docker 时需安装 Buildx 和 Compose v2.24.4 或更高版本。脚本关闭宿主机端口映射，机器人使用长轮询。
 
 按提示输入 Token，私聊机器人发送 `/id`，把自己的数字 ID 填回终端。首次启动资源库为空，可在私聊中发送 `/add 频道 @telegram Telegram 官方频道`，再搜索 `Telegram`。查看状态和日志可执行以下命令。
 
@@ -85,7 +85,7 @@ python3 ops/collector/collect.py
 python3 ops/collector/collect.py --apply
 ```
 
-部署脚本目前固定在较早的应用版本。若服务器没有 `ops/collector`，可单独复制本目录，无需重建机器人镜像。
+旧版服务器可单独复制采集器目录运行基础采集。要支持私聊转发和转发种子，请同时更新机器人代码并重建 bot 镜像。
 
 ## 启用 Meilisearch 和 Redis
 
