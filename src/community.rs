@@ -13,7 +13,97 @@ pub async fn audit(conn: &mut PgConnection, user: i64, action: &str, target: &st
     Ok(())
 }
 
+pub(crate) enum ForwardResult {
+    Added,
+    Pending,
+    Skipped,
+    Full,
+}
+
+async fn submission_available(conn: &mut PgConnection, user: i64) -> Result<bool> {
+    // Serialize the shared submission, forward and report quota per Telegram user.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(user)
+        .execute(&mut *conn)
+        .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) < 10 FROM moderation WHERE actor=$1 AND created>now()-interval '1 day'",
+    )
+    .bind(user)
+    .fetch_one(conn)
+    .await?)
+}
+
+async fn can_forward(conn: &mut PgConnection, url: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT FROM resources WHERE url=$1)
+        AND NOT EXISTS(SELECT FROM audit WHERE action='/del' AND target=$1)
+        AND NOT EXISTS(SELECT FROM sources WHERE paused AND username=split_part($1,'/',4))",
+    )
+    .bind(url)
+    .fetch_one(conn)
+    .await?)
+}
+
+async fn insert_forward(conn: &mut PgConnection, user: i64, r: &Resource) -> Result<bool> {
+    let result = sqlx::query(
+        "INSERT INTO resources(kind,url,title,description)
+        VALUES('频道',$1,$2,$3) ON CONFLICT(url) DO NOTHING",
+    )
+    .bind(&r.url)
+    .bind(&r.title)
+    .bind(&r.description)
+    .execute(&mut *conn)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
+    audit(conn, user, "/forward", &r.url).await?;
+    Ok(true)
+}
+
 impl Catalog {
+    pub(crate) async fn forward_channel(
+        &self,
+        user: i64,
+        r: &Resource,
+        admin: bool,
+    ) -> Result<ForwardResult> {
+        let url = Self::checked_url(r)?;
+        ensure!(
+            r.kind == "频道"
+                && url == r.url
+                && url
+                    .strip_prefix("https://t.me/")
+                    .is_some_and(|name| !name.contains('/')),
+            "需要公开频道主页"
+        );
+        let mut tx = self.pool.begin().await?;
+        if !can_forward(&mut tx, &url).await? {
+            return Ok(ForwardResult::Skipped);
+        }
+        let status = if admin {
+            if insert_forward(&mut tx, user, r).await? {
+                ForwardResult::Added
+            } else {
+                ForwardResult::Skipped
+            }
+        } else {
+            if !submission_available(&mut tx, user).await? {
+                return Ok(ForwardResult::Full);
+            }
+            let n=sqlx::query("INSERT INTO moderation(actor,action,url,detail) VALUES($1,'/forward',$2,$3) ON CONFLICT DO NOTHING")
+                .bind(user).bind(url).bind(json!(r)).execute(&mut *tx).await?.rows_affected();
+            if n > 0 {
+                ForwardResult::Pending
+            } else {
+                ForwardResult::Skipped
+            }
+        };
+        tx.commit().await?;
+        Ok(status)
+    }
+
     pub async fn source(
         &self,
         chat: i64,
@@ -196,8 +286,10 @@ impl Catalog {
                         json!(reason.chars().take(200).collect::<String>()),
                     )
                 };
-                let count:i64=sqlx::query_scalar("SELECT count(*) FROM moderation WHERE actor=$1 AND created>now()-interval '1 day'").bind(user).fetch_one(&mut *tx).await?;
-                ensure!(count < 10, "每天最多 10 次提交或举报");
+                ensure!(
+                    submission_available(&mut tx, user).await?,
+                    "每天最多 10 次提交或举报"
+                );
                 sqlx::query("INSERT INTO moderation(actor,action,url,detail) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
                     .bind(user).bind(cmd).bind(url).bind(detail).execute(&mut *tx).await?;
                 "已进入审核队列，重复提交会合并".into()
@@ -226,7 +318,21 @@ impl Catalog {
                     .bind(user).bind(cmd).bind(id).fetch_optional(&mut *tx).await?.context("不存在、已处理或不可自审")?;
                 let url = row.get::<String, _>("url");
                 if cmd == "/approve" {
-                    if row.get::<String, _>("action") == "/submit" {
+                    let action = row.get::<String, _>("action");
+                    if action == "/forward" {
+                        let r: Resource = serde_json::from_value(row.get("detail"))?;
+                        ensure!(
+                            Self::checked_url(&r)? == url && r.url == url,
+                            "频道记录无效"
+                        );
+                        if !can_forward(&mut tx, &url).await?
+                            || !insert_forward(&mut tx, user, &r).await?
+                        {
+                            audit(&mut tx, user, cmd, &format!("{id} {url} skipped")).await?;
+                            tx.commit().await?;
+                            return Ok(Some("该频道已收录或受限，本次未写入。".into()));
+                        }
+                    } else if action == "/submit" {
                         let r: Resource = serde_json::from_value(row.get("detail"))?;
                         Self::save(&mut tx, &r).await?;
                     } else {

@@ -437,3 +437,63 @@ async fn missing_links_need_review() -> Result<()> {
     })
     .await
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn forward_public_channels() -> Result<()> {
+    struct ChatApi(Mock);
+    #[async_trait::async_trait]
+    impl Api for ChatApi {
+        async fn call(&self, method: &str, data: Value) -> Result<Value> {
+            if method == "getChat" {
+                let name = data["chat_id"].as_str().unwrap().trim_start_matches('@');
+                return Ok(
+                    json!({"id":-42,"type":if name=="notchannel" {"supergroup"} else {"channel"},
+                   "username":name,"title":format!("公开频道 {name}"),"description":"已核验简介"}),
+                );
+            }
+            self.0.call(method, data).await
+        }
+    }
+    with_db("forward",|db|async move{
+        let bot=Bot::new(ChatApi(Mock::default()),db.clone(),"testbot".into(),vec![8],vec![]);
+        let msg=|actor,name:&str|json!({"update_id":7,"message":{
+            "from":{"id":actor},"chat":{"id":actor,"type":"private"},
+            "photo":[{}],"forward_origin":{"type":"channel","chat":{"type":"channel","id":-42,"username":name},"message_id":200}
+        }});
+        let mut group=msg(8,"example");
+        group["message"]["chat"]["type"]=json!("group");
+        bot.handle(&group).await?;
+        let mut spoof=msg(8,"example");
+        spoof["message"]["forward_origin"]["chat"]["id"]=json!(-99);
+        bot.handle(&spoof).await?;
+        bot.handle(&msg(8,"notchannel")).await?;
+        assert_eq!(db.count().await?,0);
+        bot.handle(&msg(8,"Example")).await?;
+        assert!(bot.api.0.last("sendMessage")["text"].as_str().unwrap().contains("已收录"));
+        bot.handle(&msg(8,"EXAMPLE")).await?;
+        assert_eq!(db.count().await?,1);
+        assert_eq!(db.search("已核验简介",2,0).await?[0].resource.url,"https://t.me/example");
+        bot.handle(&json!({"update_id":10,"message":{"from":{"id":8},"chat":{"id":8,"type":"private"},
+            "forward_origin":{"type":"user"},"text":"/del @example",
+            "entities":[{"type":"text_link","url":"https://t.me/OtherChan/123"},
+                        {"type":"text_link","url":"https://t.me/OtherChan/456"}]}})).await?;
+        assert_eq!(db.count().await?,2);
+        bot.handle(&msg(9,"ThirdChan")).await?;
+        bot.handle(&msg(9,"ThirdChan")).await?;
+        assert_eq!(db.count().await?,2);
+        assert!(db.command(9,"/approve","1",false,true).await.is_err());
+        db.command(8,"/approve","1",true,true).await?;
+        assert_eq!(db.count().await?,3);
+        db.command(8,"/del","@ThirdChan",true,true).await?;
+        bot.handle(&msg(8,"ThirdChan")).await?;
+        assert_eq!(db.count().await?,2);
+        for n in 0..10 {
+            bot.handle(&msg(9,&format!("sample{n}"))).await?;
+        }
+        assert!(bot.api.0.last("sendMessage")["text"].as_str().unwrap().contains("10 条"));
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM moderation").fetch_one(&db.pool).await?,10);
+        assert!(db.command(9,"/submit","频道 @onemore 多余",false,false).await.is_err());
+        Ok(())
+    }).await
+}

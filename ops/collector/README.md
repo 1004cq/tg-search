@@ -16,7 +16,7 @@ python3 ops/collector/collect.py > /root/tg-preview.json
 jq -r '.[] | [.kind, .url, .title] | @tsv' /root/tg-preview.json | head -30
 ```
 
-默认种子为示例频道 @BotNews。先换成有权收录的公开频道。预览不操作数据库，输出本轮候选，实际导入会额外过滤受保护记录。确认范围后启用定时任务，将立即运行一次并在每次运行结束约 30 分钟后再次执行。脚本会获取并发布符合条件的内容，无人工审批环节。
+默认种子为示例频道 @BotNews。先换成有权收录的公开频道。预览不写入数据库，输出本轮候选，实际导入会额外过滤受保护记录。确认范围后启用定时任务，将立即运行一次并在每次运行结束约 30 分钟后再次执行。脚本会获取并发布符合条件的内容，无人工审批环节。
 
 ```bash
 cd /opt/tg-search
@@ -32,6 +32,7 @@ systemctl list-timers tg-search-collector.timer
 | 配置 | 说明 |
 | --- | --- |
 | seeds | 公开频道名数组，接受 @BotNews、BotNews、https://t.me/BotNews |
+| forwarded_seeds | 默认 false。设为 true 后通过 db 容器只读查询，将管理员转发收录或审核通过的公开频道补入种子，手动种子优先。种子总数受 max_channels 限制，超限时优先最新收录的频道。不会选取已删除、屏蔽或由 Bot API 管理的来源。开启后可将 seeds 设为 []，预览也需要运行中的 db 容器 |
 | directories | 可选，本地导航页 HTML 快照路径数组，相对配置文件解析，每份限制 3 MiB，提取的名字也算作种子。不会访问任意导航网站 |
 | exclude | 排除的频道名，优先于种子及自动发现。停止采集某个频道时在此填写 |
 | depth | 默认 1，表示允许从种子再发现一层，0 为仅种子，最大 3 |

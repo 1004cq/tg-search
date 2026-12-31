@@ -49,6 +49,13 @@ class TestCollector(unittest.TestCase):
             with self.assertRaises(ValueError):
                 collect.username(value)
 
+    @patch("collect.compose", return_value="blocked\nsecondchan\nthirdchan\n")
+    def test_forwarded_seeds_respect_exclusions_and_total(self, compose):
+        self.cfg.update(max_channels=2, exclude={"blocked"})
+        collect.add_forwarded(None, self.cfg)
+        self.assertEqual(self.cfg["seeds"], {"alpha", "secondchan"})
+        self.assertIn("BEGIN READ ONLY", compose.call_args.args[2])
+
     def test_wrong_channel_and_non_preview(self):
         for html in (fixture("other"), "<title>Telegram</title>", fixture(number=2**32)):
             page = collect.Preview("alpha")

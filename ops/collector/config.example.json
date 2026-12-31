@@ -1,5 +1,6 @@
 {
   "seeds": ["@BotNews"],
+  "forwarded_seeds": false,
   "exclude": [],
   "directories": [],
   "depth": 1,

@@ -151,9 +151,11 @@ def load_config(path):
         raise ValueError("配置必须是 JSON 对象")
     limits = {"depth": (1, 0, 3), "max_channels": (40, 1, 500),
               "requests": (12, 1, 100), "pages": (2, 1, 5), "delay": (5, 3, 60)}
-    extra = config.keys() - (limits.keys() | {"seeds", "exclude", "directories"})
+    extra = config.keys() - (limits.keys() | {"seeds", "exclude", "directories", "forwarded_seeds"})
     if extra:
         raise ValueError(f"未知配置项 {extra}")
+    if not isinstance(config.setdefault("forwarded_seeds", False), bool):
+        raise ValueError("forwarded_seeds 需要 true 或 false")
     for key, (default, low, high) in limits.items():
         value = config.setdefault(key, default)
         if type(value) is not int or not low <= value <= high:
@@ -172,7 +174,7 @@ def load_config(path):
         seeds.update(names(data.decode("utf-8")))
     config["exclude"] = {username(v) for v in config["exclude"]}
     config["seeds"] = seeds - config["exclude"]
-    if not 1 <= len(config["seeds"]) <= config["max_channels"]:
+    if len(config["seeds"]) > config["max_channels"] or (not config["seeds"] and not config["forwarded_seeds"]):
         raise ValueError("请配置有效种子，数量不能超过 max_channels")
     return config
 
@@ -264,6 +266,30 @@ def compose(project, args, data):
                           timeout=120).stdout
 
 
+def add_forwarded(project, cfg):
+    """Prefer explicit seeds. Only accept active channels published by a forward."""
+    if len(cfg["seeds"]) >= cfg["max_channels"]:
+        return
+    query = """
+    BEGIN READ ONLY;
+    SELECT DISTINCT ON (r.id) split_part(r.url, '/', 4)
+    FROM resources r JOIN audit a ON a.target=r.url AND a.action='/forward'
+    WHERE r.kind='频道' AND r.active AND NOT r.blocked
+        AND r.url ~ '^https://t[.]me/[a-z][a-z0-9_]{3,31}$'
+        AND NOT EXISTS (SELECT FROM sources s WHERE s.username=split_part(r.url,'/',4))
+        AND NOT EXISTS (SELECT FROM audit d WHERE d.action='/del' AND d.target=r.url)
+    ORDER BY r.id DESC LIMIT 500;
+    COMMIT;
+    """
+    output = compose(project, ["db", "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
+                               "-U", "tg_search", "-d", "tg_search"], query)
+    for name in output.splitlines():
+        if name not in cfg["exclude"]:
+            cfg["seeds"].add(username(name))
+        if len(cfg["seeds"]) >= cfg["max_channels"]:
+            break
+
+
 def inspect_rows(project, urls):
     # The only SQL interpolation is a hex-encoded JSON array of canonical URLs.
     payload = json.dumps(urls).encode().hex()
@@ -351,8 +377,10 @@ def main():
     with (base / "collect.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = json.loads(path.read_text()) if path.exists() else {}
-        if args.apply and not (args.project / "compose.yaml").is_file():
+        if (args.apply or cfg["forwarded_seeds"]) and not (args.project / "compose.yaml").is_file():
             raise ValueError("找不到 compose.yaml，请指定 --project")
+        if cfg["forwarded_seeds"]:
+            add_forwarded(args.project, cfg)
         rows, failures = crawl(cfg, state)
         print(f"队列 {len(state.get('channels', {}))} 个频道，获取 {len(rows)} 条，"
               f"失败 {failures} 次", file=sys.stderr)

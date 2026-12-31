@@ -1,9 +1,11 @@
+mod forward;
+
 use crate::catalog::{Catalog, KINDS, PAGE, Resource};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-const HELP: &str = "🔎 TG 搜索\n\n私聊直接发送关键词，例如「Rust 教程」。多个词用空格分开。\n群聊使用 /search 关键词\n\n/hot 今日热搜 · /hot hour · /hot week\n/suggest 搜索建议\n/history 搜索历史（默认关闭）\n/submit 分类 链接 标题 | 简介\n/report 链接 原因\n/browse 浏览最新收录\n/stats 查看资源数量\n/id 查看自己的用户 ID\n/help 查看帮助\n\n仅搜索已收录的公开资源。命中公开标题的词可能计入热搜，每日至少 3 人搜索才上榜。";
-const ADMIN: &str = "\n\n管理员私聊命令\n/metrics 运行指标\n/add 分类 链接 标题 | 简介\n/del 链接\n分类可选群组、频道、视频、音乐、电影、新闻、图片、文件、其他。\n/review 审核 · /score 评分 · /reload 重新加载\n/pause 频道ID · /resume 频道ID";
+const HELP: &str = "🔎 TG 搜索\n\n私聊直接发送关键词，例如「Rust 教程」。多个词用空格分开。\n群聊使用 /search 关键词\n\n/hot 今日热搜 · /hot hour · /hot week\n/suggest 搜索建议\n/history 搜索历史（默认关闭）\n私聊转发公开频道原帖可投稿频道，转发搜索结果可识别频道链接。\n/submit 分类 链接 标题 | 简介\n/report 链接 原因\n/browse 浏览最新收录\n/stats 查看资源数量\n/id 查看自己的用户 ID\n/help 查看帮助\n\n仅搜索已收录的公开资源。命中公开标题的词可能计入热搜，每日至少 3 人搜索才上榜。";
+const ADMIN: &str = "\n\n管理员私聊命令\n转发公开频道直接收录，每条消息最多 10 个。\n/metrics 运行指标\n/add 分类 链接 标题 | 简介\n/del 链接\n分类可选群组、频道、视频、音乐、电影、新闻、图片、文件、其他。\n/review 审核 · /score 评分 · /reload 重新加载\n/pause 频道ID · /resume 频道ID";
 const LIMITED: &str = "搜索太频繁，请在下一分钟再试。";
 const EXPIRED: &str = "搜索已过期或不属于你，请重新搜索。";
 
@@ -108,15 +110,24 @@ impl<A: Api> Bot<A> {
         } else if let Some(inline) = u.get("inline_query") {
             self.inline(inline).await?;
         } else if let Some(m) = u.get("message")
-            && let (Some(chat), Some(user), Some(text), Some(key)) = (
+            && let (Some(chat), Some(user), Some(key)) = (
                 m["chat"]["id"].as_i64(),
                 m["from"]["id"].as_i64(),
-                m["text"].as_str(),
                 u["update_id"].as_i64(),
             )
         {
-            self.message(chat, user, key, m["chat"]["type"] == "private", text.trim())
-                .await?;
+            let private = m["chat"]["type"] == "private";
+            if m.get("forward_origin").is_some()
+                || m.get("forward_date").is_some()
+                || m.get("forward_from_chat").is_some()
+            {
+                // A forwarded post may itself start with a command.
+                if private {
+                    self.forward(chat, user, m).await?;
+                }
+            } else if let Some(text) = m["text"].as_str() {
+                self.message(chat, user, key, private, text.trim()).await?;
+            }
         }
         Ok(())
     }
